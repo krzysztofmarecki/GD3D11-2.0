@@ -141,13 +141,65 @@ namespace Toolbox {
         return false;
     }
 
-    /** Computes the Distance of a point to an AABB */
-    float ComputePointAABBDistance( const XMFLOAT3& p, const XMFLOAT3& min, const XMFLOAT3& max ) {
+    float ComputePointAABBDistance(const XMFLOAT3& p, const XMFLOAT3& min, const XMFLOAT3& max)
+    {
+        float dx = std::max(std::max(min.x - p.x, 0.0f), p.x - max.x);
+        float dy = std::max(std::max(min.y - p.y, 0.0f), p.y - max.y);
+        float dz = std::max(std::max(min.z - p.z, 0.0f), p.z - max.z);
+        return sqrtf( dx * dx + dy * dy + dz * dz );
+    }
+
+    float ComputePointAABBDistanceXZSquared( const XMFLOAT3& p, const XMFLOAT3& min, const XMFLOAT3& max )
+    {
         float dx = std::max( std::max( min.x - p.x, 0.0f ), p.x - max.x );
-        float dy = std::max( std::max( min.y - p.y, 0.0f ), p.y - max.y );
+        float dz = std::max( std::max( min.z - p.z, 0.0f ), p.z - max.z );
+
+        return dx * dx + dz * dz;
+    }
+
+    __m128 ComputeD( const __m128& p, const __m128& min, const __m128& max )
+    {
+        return _mm_max_ps( _mm_max_ps( _mm_sub_ps( min, p ), _mm_set_ps1( 0 ) ), _mm_sub_ps( p, max ) );
+    }
+
+    float ComputePointAABBDistanceXZSquared( const __m128& p, const __m128& min, const __m128& max )
+    {
+        const __m128 d = ComputeD( p, min, max );
+        return d.m128_f32[0] * d.m128_f32[0]
+             + d.m128_f32[2] * d.m128_f32[2];
+    }
+
+    float ComputePointAABBDistanceSquared( const __m128& p, const __m128& min, const __m128& max )
+    {
+        const __m128 d = ComputeD( p, min, max );
+        return d.m128_f32[0] * d.m128_f32[0]
+             + d.m128_f32[1] * d.m128_f32[1]
+             + d.m128_f32[2] * d.m128_f32[2];
+    }
+
+    /** Computes the Distance of a point to an AABB */
+    float ComputePointAABBDistanceXZ( const XMFLOAT3& p, const XMFLOAT3& min, const XMFLOAT3& max ) {
+        float dx = std::max( std::max( min.x - p.x, 0.0f ), p.x - max.x );
         float dz = std::max( std::max( min.z - p.z, 0.0f ), p.z - max.z );
         //return sqrtf( dx * dx + dz * dz );
-        return _mm_cvtss_f32( _mm_rcp_ss( _mm_rsqrt_ss( _mm_set_ss( dx * dx + dz * dz ) ) ) );
+        return _mm_cvtss_f32( _mm_rcp_ss( _mm_rsqrt_ss( _mm_set_ss( ComputePointAABBDistanceXZSquared(p, min, max) ) ) ) );
+    }
+
+    float CalculateTriangleArea(float3 p0, float3 p1, float3 p2)
+    {
+		// Heron's Formula
+		auto dist = [](const float3 p0, const float3 p1) {
+			float dx = p0.x - p1.x;
+			float dy = p0.y - p1.y;
+			float dz = p0.z - p1.z;
+			return sqrtf(dx * dx + dy * dy + dz * dz);
+		};
+
+		const float a = dist(p0, p1);
+		const float b = dist(p0, p2);
+		const float c = dist(p1, p2);
+		const float s = (a + b + c) / 2;
+		return sqrtf(fmaxf(0.f, s * (s - a) * (s - b) * (s - c))); // there can be numerical precision issues for 0 area triangles, hence max(0, ...)
     }
 
     /** Computes the Normal of a triangle */
@@ -216,15 +268,43 @@ namespace Toolbox {
         return true;
     }
 
+    bool IntersectBox( const XMFLOAT3& min, const XMFLOAT3& max, const XMFLOAT3& origin, const XMFLOAT3& direction, float& tEnter, float& tExit ) {
+        const XMFLOAT3 dirfrac = { 1.0f / direction.x,
+                                   1.0f / direction.y,
+                                   1.0f / direction.z };
+
+        const float t1 = (min.x - origin.x) * dirfrac.x;
+        const float t2 = (max.x - origin.x) * dirfrac.x;
+        const float t3 = (min.y - origin.y) * dirfrac.y;
+        const float t4 = (max.y - origin.y) * dirfrac.y;
+        const float t5 = (min.z - origin.z) * dirfrac.z;
+        const float t6 = (max.z - origin.z) * dirfrac.z;
+
+        tEnter = std::max( std::max( std::min( t1, t2 ), std::min( t3, t4 ) ), std::min( t5, t6 ) );
+        tExit = std::min( std::min( std::max( t1, t2 ), std::max( t3, t4 ) ), std::max( t5, t6 ) );
+
+        if ( tExit < 0 || (tEnter > tExit) )
+            return false;
+        return true;
+    }
+
     /** Returns whether two AABBs are intersecting or not */
     bool AABBsOverlapping( const XMFLOAT3& minA, const XMFLOAT3& maxA, const XMFLOAT3& minB, const XMFLOAT3& maxB ) {
         //Check if Box1's max is greater than Box2's min and Box1's min is less than Box2's max
-        return(maxA.x > minB.x &&
-            minA.x < maxB.x &&
-            maxA.y > minB.y &&
-            minA.y < maxB.y &&
-            maxA.z > minB.z &&
-            minA.z < maxB.z);
+        return(maxA.x >= minB.x &&
+            minA.x <= maxB.x &&
+            maxA.y >= minB.y &&
+            minA.y <= maxB.y &&
+            maxA.z >= minB.z &&
+            minA.z <= maxB.z);
+    }
+
+    bool AABBsOverlapping( __m128 minA, __m128 maxA, __m128 minB, __m128 maxB )
+    {
+        __m128 x = _mm_cmpge_ps( maxA, minB );
+        __m128 y = _mm_cmpge_ps( maxB, minA );
+        __m128 xANDy = _mm_and_ps( x, y );
+        return _mm_movemask_ps( xANDy ) == 0xF;
     }
 
     /** Converts a multi-byte-string to wide-char */
@@ -335,5 +415,43 @@ namespace Toolbox {
 
         // We dont expect anyone to play for 49 Days straight!
         return static_cast<DWORD>( std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s_startPoint).count() );
+    }
+    zTBBox3D TransformBB(const zTBBox3D bb, XMMATRIX transform)
+    {
+        __m128 bbVertexBuffer[8];
+        bbVertexBuffer[0] = _mm_set_ps(1, bb.Min.z, bb.Min.y, bb.Min.x);
+        bbVertexBuffer[1] = _mm_set_ps(1, bb.Max.z, bb.Min.y, bb.Min.x);
+        bbVertexBuffer[2] = _mm_set_ps(1, bb.Min.z, bb.Min.y, bb.Max.x);
+        bbVertexBuffer[3] = _mm_set_ps(1, bb.Max.z, bb.Min.y, bb.Max.x);
+        bbVertexBuffer[4] = _mm_set_ps(1, bb.Min.z, bb.Max.y, bb.Min.x);
+        bbVertexBuffer[5] = _mm_set_ps(1, bb.Max.z, bb.Max.y, bb.Min.x);
+        bbVertexBuffer[6] = _mm_set_ps(1, bb.Min.z, bb.Max.y, bb.Max.x);
+        bbVertexBuffer[7] = _mm_set_ps(1, bb.Max.z, bb.Max.y, bb.Max.x);
+
+        __m128 bbTransformed[8];
+
+        transform = XMMatrixTranspose(transform);
+
+        for (int i = 0; i < 8; i++) {
+            const __m128 temp = XMVector4Transform(bbVertexBuffer[i], transform);
+            const float w = XMVectorGetW(temp);
+            bbTransformed[i] = _mm_div_ps(temp, _mm_set_ps(1, w, w, w));
+        }
+
+        __m128 min = _mm_set_ps1(FLT_MAX);
+        __m128 max = _mm_set_ps1(-FLT_MAX);
+        for (int i = 0; i < 8; i++) {
+            min = _mm_min_ps(min, bbTransformed[i]);
+            max = _mm_max_ps(max, bbTransformed[i]);
+        }
+        zTBBox3D ztbbTransformed;
+        ztbbTransformed.Min = { min.m128_f32[0], min.m128_f32[1], min.m128_f32[2] };
+        ztbbTransformed.Max = { max.m128_f32[0], max.m128_f32[1], max.m128_f32[2] };
+        return ztbbTransformed;
+    }
+    const float GetRealNearPlane( const XMMATRIX& proj )
+    {
+        // sync with GothicAPI::GetProjectionMatrix
+        return -proj.r[2].m128_f32[3] / (proj.r[2].m128_f32[2] - 1.f);
     }
 }

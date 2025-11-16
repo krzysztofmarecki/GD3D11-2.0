@@ -11,6 +11,10 @@ struct ExVertexStruct {
     float2 TexCoord;
     float2 TexCoord2;
     DWORD Color;
+
+    bool operator<( const ExVertexStruct& rhs ) const {
+        return Position < rhs.Position || Normal < rhs.Normal || TexCoord < rhs.TexCoord || TexCoord2 < rhs.TexCoord2 || Color < rhs.Color;
+    }
 };
 
 struct SimpleObjectVertexStruct {

@@ -225,12 +225,23 @@ int WINAPI hooked_WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR l
 }
 #endif
 
+JobSystem g_jobSystem;
+
 BOOL WINAPI DllMain( HINSTANCE hInst, DWORD reason, LPVOID ) {
     if ( DetourIsHelperProcess() ) {
         return TRUE;
     }
 
+    
+
     if ( reason == DLL_PROCESS_ATTACH ) {
+        Log::Clear();
+
+        const int numberOfThreads = std::max(1,  int(std::thread::hardware_concurrency() - 1));
+        LogInfo() << "Initializing job system with " << numberOfThreads << " workers";
+        g_jobSystem.Initialize(numberOfThreads);
+
+
         DetourRestoreAfterWith();
         DetourTransactionBegin();
 
@@ -246,7 +257,7 @@ BOOL WINAPI DllMain( HINSTANCE hInst, DWORD reason, LPVOID ) {
         //_CrtSetDbgFlag (_CRTDBG_ALLOC_MEM_DF | _CRTDBG_LEAK_CHECK_DF);
         SetupWorkingDirectory();
         if ( !Engine::PassThrough ) {
-            Log::Clear();
+            
             LogInfo() << "Starting DDRAW Proxy DLL.";
 
             if ( CoInitializeEx( NULL, COINIT::COINIT_APARTMENTTHREADED ) == S_OK ) {

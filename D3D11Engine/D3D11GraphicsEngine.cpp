@@ -8,7 +8,6 @@
 #include "D3D11GShader.h"
 #include "D3D11HDShader.h"
 #include "D3D11LineRenderer.h"
-#include "D3D11OcclusionQuerry.h"
 #include "D3D11PShader.h"
 #include "D3D11PfxRenderer.h"
 #include "D3D11PipelineStates.h"
@@ -27,6 +26,7 @@
 #include "zCView.h"
 #include "zCVobLight.h"
 #include "oCNPC.h"
+#include "zCModel.h"
 #include <DDSTextureLoader.h>
 #include <ScreenGrab.h>
 #include <wincodec.h>
@@ -36,6 +36,7 @@
 #include <codecvt>
 #include <wrl\client.h>
 #include "D3D11_Helpers.h"
+#include "Octree.h"
 
 #if !PUBLIC_RELEASE
 #define DEBUG_D3D11
@@ -44,6 +45,15 @@
 #include "SteamOverlay.h"
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+
+#include "OcclusionCulling.h"
+#include "CullingUtility.h"
+#include "MaskedOcclusionCulling.h"
+
+#pragma comment(lib, "MaskedOcclusionCulling.lib")
+#include "JobSystem/JobSystem.h"
+
+extern JobSystem g_jobSystem;
 
 namespace wrl = Microsoft::WRL;
 
@@ -73,7 +83,8 @@ D3D11GraphicsEngine::D3D11GraphicsEngine() {
     PresentPending = false;
     SaveScreenshotNextFrame = false;
     LineRenderer = std::make_unique<D3D11LineRenderer>();
-    Occlusion = std::make_unique<D3D11OcclusionQuerry>();
+    cullingMainCamera = std::make_unique<OcclusionCulling>();
+    cullingSun = std::make_unique<OcclusionCulling>();
 
     m_FrameLimiter = std::make_unique<FpsLimiter>();
     m_LastFrameLimit = 0;
@@ -88,6 +99,11 @@ D3D11GraphicsEngine::D3D11GraphicsEngine() {
     CachedRefreshRate.Numerator = 0;
     CachedRefreshRate.Denominator = 0;
     unionCurrentCustomFontMultiplier = 1.0;
+
+    counterRenderMainCamera      = std::make_unique<JobSystem::Counter>( 1 );
+    counterCollectVobsMainCamera = std::make_unique<JobSystem::Counter>( 1 );
+    counterCollectMobsMainCamera = std::make_unique<JobSystem::Counter>( 1 );
+    counterCollectLights         = std::make_unique<JobSystem::Counter>( 1 );
 }
 
 D3D11GraphicsEngine::~D3D11GraphicsEngine() {
@@ -264,6 +280,9 @@ XRESULT D3D11GraphicsEngine::Init() {
 
     PS_WaterfallFoam = ShaderManager->GetPShader( "PS_WaterfallFoam" );
 
+    PS_VisualizeDepth = ShaderManager->GetPShader( "PS_VisualizeDepth" );
+    VS_FullScreenQuad = ShaderManager->GetVShader( "VS_FullScreenTriangle" );
+
     TempVertexBuffer = std::make_unique<D3D11VertexBuffer>();
     TempVertexBuffer->Init(
         nullptr, DRAWVERTEXARRAY_BUFFER_SIZE, D3D11VertexBuffer::B_VERTEXBUFFER,
@@ -306,12 +325,14 @@ XRESULT D3D11GraphicsEngine::Init() {
     SetDebugName( TempHUDVertexBuffer->GetShaderResourceView().Get(), "TempVertexBuffer->ShaderResourceView" );
     SetDebugName( TempHUDVertexBuffer->GetVertexBuffer().Get(), "TempVertexBuffer->VertexBuffer" );
 
-    DynamicInstancingBuffer = std::make_unique<D3D11VertexBuffer>();
-    DynamicInstancingBuffer->Init(
-        nullptr, INSTANCING_BUFFER_SIZE, D3D11VertexBuffer::B_VERTEXBUFFER,
-        D3D11VertexBuffer::U_DYNAMIC, D3D11VertexBuffer::CA_WRITE );
-    SetDebugName( DynamicInstancingBuffer->GetShaderResourceView().Get(), "DynamicInstancingBuffer->ShaderResourceView" );
-    SetDebugName( DynamicInstancingBuffer->GetVertexBuffer().Get(), "DynamicInstancingBuffer->VertexBuffer" );
+    DynamicInstancingBufferMainCamera     = std::make_unique<D3D11VertexBuffer>("DynamicInstancingBufferMainCamera");
+    DynamicInstancingBufferSun            = std::make_unique<D3D11VertexBuffer>("DynamicInstancingBufferSun");
+    DynamicInstancingBufferMainCamera   ->Init(nullptr, INSTANCING_BUFFER_SIZE, D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_DYNAMIC, D3D11VertexBuffer::CA_WRITE );
+    DynamicInstancingBufferSun->Init(nullptr, INSTANCING_BUFFER_SIZE, D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_DYNAMIC, D3D11VertexBuffer::CA_WRITE );
+
+
+
+
 
     D3D11_SAMPLER_DESC samplerDesc;
     samplerDesc.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -890,6 +911,12 @@ XRESULT D3D11GraphicsEngine::OnResize( INT2 newSize ) {
 
 /** Called when the game wants to render a new frame */
 XRESULT D3D11GraphicsEngine::OnBeginFrame() {
+    
+    auto& timing = Engine::GAPI->GetRendererState().RendererInfo.Timing;
+    timing.timepointBegin_onBeginFrame = std::chrono::high_resolution_clock::now();
+    auto duration_onFrameEnd_onBeginFrame = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointBegin_onBeginFrame - timing.timepointEnd_OnEndFrame);
+    timing.BetweenOnEndFrame_OnBeginFrameMs = duration_onFrameEnd_onBeginFrame.count() * 0.000001f;
+
     if ( !m_isWindowActive && GetForegroundWindow() == OutputWindow ) {
         // Just in case to check if somehow we didn't get informed the window got activated
         m_isWindowActive = true;
@@ -1048,15 +1075,25 @@ XRESULT D3D11GraphicsEngine::OnBeginFrame() {
     PS_Simple = ShaderManager->GetPShader( "PS_Simple" );
     GS_Billboard = ShaderManager->GetGShader( "GS_Billboard" );
     PS_LinDepth = ShaderManager->GetPShader( "PS_LinDepth" );
+    timing.timepointEnd_onBeginFrame = std::chrono::high_resolution_clock::now();
+    timing.OnBeginFrameMs = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointEnd_onBeginFrame - timing.timepointBegin_onBeginFrame).count() * 0.000001f;
     return XR_SUCCESS;
 }
 
 /** Called when the game ended it's frame */
 XRESULT D3D11GraphicsEngine::OnEndFrame() {
+    auto& timing = Engine::GAPI->GetRendererState().RendererInfo.Timing;
+    timing.timepointBegin_OnEndFrame = std::chrono::high_resolution_clock::now();
+    auto durationOnStartWorldRenderingEnd_OnEndFrame = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointBegin_OnEndFrame - timing.timepointEnd_OnStartWorldRendering);
+    timing.BetweenOnStartWorldRendering_OnEndFrameMs = durationOnStartWorldRenderingEnd_OnEndFrame.count() * 0.000001f;
+
     Present();
 
     Engine::GAPI->GetRendererState().RendererInfo.Timing.StopTotal();
+    timing.TotalD3D11Ms = timing.TotalMS - timing.BetweenOnStartWorldRendering_OnEndFrameMs;
     m_FrameLimiter->Wait();
+    timing.timepointEnd_OnEndFrame = std::chrono::high_resolution_clock::now();
+    timing.OnEndFrameMs = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointEnd_OnEndFrame - timing.timepointBegin_OnEndFrame).count() * 0.000001f;
     return XR_SUCCESS;
 }
 
@@ -1358,14 +1395,6 @@ XRESULT D3D11GraphicsEngine::SetViewport( const ViewportInfo& viewportInfo ) {
 
 /** Draws a vertexbuffer, non-indexed (World)*/
 XRESULT D3D11GraphicsEngine::DrawVertexBuffer( D3D11VertexBuffer* vb, unsigned int numVertices, unsigned int stride ) {
-#ifdef RECORD_LAST_DRAWCALL
-    g_LastDrawCall.Type = DrawcallInfo::VB;
-    g_LastDrawCall.NumElements = numVertices;
-    g_LastDrawCall.BaseVertexLocation = 0;
-    g_LastDrawCall.BaseIndexLocation = 0;
-    if ( !g_LastDrawCall.Check() ) return XR_SUCCESS;
-#endif
-
     UINT offset = 0;
     UINT uStride = stride;
     GetContext()->IASetVertexBuffers( 0, 1, vb->GetVertexBuffer().GetAddressOf(), &uStride, &offset );
@@ -1380,18 +1409,11 @@ XRESULT D3D11GraphicsEngine::DrawVertexBuffer( D3D11VertexBuffer* vb, unsigned i
 }
 
 /** Draws a vertexbuffer, non-indexed (VOBs)*/
-XRESULT D3D11GraphicsEngine::DrawVertexBufferIndexed( D3D11VertexBuffer* vb,
-    D3D11VertexBuffer* ib,
-    unsigned int numIndices,
-    unsigned int indexOffset ) {
-#ifdef RECORD_LAST_DRAWCALL
-    g_LastDrawCall.Type = DrawcallInfo::VB_IX;
-    g_LastDrawCall.NumElements = numIndices;
-    g_LastDrawCall.BaseVertexLocation = 0;
-    g_LastDrawCall.BaseIndexLocation = indexOffset;
-    if ( !g_LastDrawCall.Check() ) return XR_SUCCESS;
-#endif
-
+XRESULT D3D11GraphicsEngine::DrawVertexBufferIndexed( const D3D11VertexBuffer* vb,
+    const D3D11VertexBuffer* ib,
+    unsigned int numIndices) {
+    assert( vb );
+    assert( ib );
     if ( vb ) {
         UINT offset = 0;
         UINT uStride = sizeof( ExVertexStruct );
@@ -1408,40 +1430,11 @@ XRESULT D3D11GraphicsEngine::DrawVertexBufferIndexed( D3D11VertexBuffer* vb,
 
     if ( numIndices ) {
         // Draw the mesh
-        GetContext()->DrawIndexed( numIndices, indexOffset, 0 );
+        GetContext()->DrawIndexed( numIndices, 0, 0 );
 
         Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTriangles +=
             numIndices / 3;
     }
-    return XR_SUCCESS;
-}
-
-XRESULT D3D11GraphicsEngine::DrawVertexBufferIndexedUINT(
-    D3D11VertexBuffer* vb, D3D11VertexBuffer* ib, unsigned int numIndices,
-    unsigned int indexOffset ) {
-#ifdef RECORD_LAST_DRAWCALL
-    g_LastDrawCall.Type = DrawcallInfo::VB_IX_UINT;
-    g_LastDrawCall.NumElements = numIndices;
-    g_LastDrawCall.BaseVertexLocation = 0;
-    g_LastDrawCall.BaseIndexLocation = indexOffset;
-    if ( !g_LastDrawCall.Check() ) return XR_SUCCESS;
-#endif
-
-    if ( vb ) {
-        UINT offset = 0;
-        UINT uStride = sizeof( ExVertexStruct );
-        GetContext()->IASetVertexBuffers( 0, 1, vb->GetVertexBuffer().GetAddressOf(), &uStride, &offset );
-        GetContext()->IASetIndexBuffer( ib->GetVertexBuffer().Get(), DXGI_FORMAT_R32_UINT, 0 );
-    }
-
-    if ( numIndices ) {
-        // Draw the mesh
-        GetContext()->DrawIndexed( numIndices, indexOffset, 0 );
-
-        Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTriangles +=
-            numIndices / 3;
-    }
-
     return XR_SUCCESS;
 }
 
@@ -1953,7 +1946,7 @@ XRESULT D3D11GraphicsEngine::DrawInstanced(
 
     // Check buffersize
     D3D11_BUFFER_DESC desc;
-    DynamicInstancingBuffer->GetVertexBuffer()->GetDesc( &desc );
+    DynamicInstancingBufferMainCamera->GetVertexBuffer()->GetDesc( &desc );
 
     if ( desc.ByteWidth < instanceDataStride * numInstances ) {
         if ( Engine::GAPI->GetRendererState().RendererSettings.EnableDebugLog )
@@ -1964,16 +1957,16 @@ XRESULT D3D11GraphicsEngine::DrawInstanced(
         // Buffer too small, recreate it
         // Put in some little extra space (32) so we don't need to recreate this
         // every frame when approaching a field of stones or something.
-        DynamicInstancingBuffer->Init(
+        DynamicInstancingBufferMainCamera->Init(
             nullptr, instanceDataStride * (numInstances + 32),
             D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_DYNAMIC, D3D11VertexBuffer::CA_WRITE );
 
-        SetDebugName( DynamicInstancingBuffer->GetShaderResourceView().Get(), "DynamicInstancingBuffer->ShaderResourceView" );
-        SetDebugName( DynamicInstancingBuffer->GetVertexBuffer().Get(), "DynamicInstancingBuffer->VertexBuffer" );
+        SetDebugName( DynamicInstancingBufferMainCamera->GetShaderResourceView().Get(), "DynamicInstancingBufferMainCamera->ShaderResourceView" );
+        SetDebugName( DynamicInstancingBufferMainCamera->GetVertexBuffer().Get(), "DynamicInstancingBufferMainCamera->VertexBuffer" );
     }
 
     // Update the vertexbuffer
-    DynamicInstancingBuffer->UpdateBuffer( instanceData,
+    DynamicInstancingBufferMainCamera->UpdateBuffer( instanceData,
         instanceDataStride * numInstances );
 
     // Bind shader and pipeline flags
@@ -2000,7 +1993,7 @@ XRESULT D3D11GraphicsEngine::DrawInstanced(
     UINT uStride[] = { vertexStride, instanceDataStride };
     ID3D11Buffer* buffers[2] = {
         vb->GetVertexBuffer().Get(),
-        DynamicInstancingBuffer->GetVertexBuffer().Get(),
+        DynamicInstancingBufferMainCamera->GetVertexBuffer().Get(),
     };
     GetContext()->IASetVertexBuffers( 0, 2, buffers, uStride, offset );
 
@@ -2167,8 +2160,18 @@ XRESULT D3D11GraphicsEngine::UpdateRenderStates() {
     return XR_SUCCESS;
 }
 
+std::unique_ptr<Octree> g_octree = nullptr;
+
 /** Called when we started to render the world */
 XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
+    TimerMs wholeFrametimer;
+    auto& timing = Engine::GAPI->GetRendererState().RendererInfo.Timing;
+    timing.timepointBegin_OnStartWorldRendering = std::chrono::high_resolution_clock::now();
+    auto durationOnBeginFrame_OnStartWorldRendering = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointBegin_OnStartWorldRendering - timing.timepointEnd_onBeginFrame);
+    timing.BetweenOnBeginFrame_OnStartWorldRenderingMs = durationOnBeginFrame_OnStartWorldRendering.count() * 0.000001f;
+    timing.BetweenSetCamera_OnStartWorldRenderMs = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointBegin_OnStartWorldRendering - timing.timepointAfterCameraUpdate).count() * 0.000001f;
+    timing.timer0 = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointBegin_OnStartWorldRendering - timing.timepointBegin_OnEndFrame).count() * 0.000001f;
+    
     SetDefaultStates();
 
     if ( Engine::GAPI->GetRendererState().RendererSettings.DisableRendering )
@@ -2196,6 +2199,11 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     Engine::GAPI->GetRendererState().RendererSettings.DrawSkeletalMeshes = bDrawVobsGlobal;
 #endif 
 
+    timing.t0 = wholeFrametimer.ElapsedTime();
+
+
+
+
     ID3D11RenderTargetView* rtvs[] = {
         GBuffer0_Diffuse->GetRenderTargetView().Get(),
         GBuffer1_Normals->GetRenderTargetView().Get(),
@@ -2203,7 +2211,9 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     GetContext()->OMSetRenderTargets( 3, rtvs, DepthStencilBuffer->GetDepthStencilView().Get() );
 
     Engine::GAPI->SetFarPlane(
-        Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius * WORLD_SECTION_SIZE );
+        Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius * WORLD_2D_SECTION_SIZE );
+
+    KickCulling();
 
     D3D11_VIEWPORT vp;
     vp.TopLeftX = 0.0f;
@@ -2218,7 +2228,6 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     Clear( float4( Engine::GAPI->GetRendererState().GraphicsState.FF_FogColor, 0.0f ) );
 
     // Clear textures from the last frame
-    RenderedVobs.clear();
     FrameWaterSurfaces.clear();
     FrameTransparencyMeshes.clear();
     FrameTransparencyMeshesPortal.clear();
@@ -2233,7 +2242,7 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     // Update view distances
     InfiniteRangeConstantBuffer->UpdateBuffer( float4( FLT_MAX, 0, 0, 0 ).toPtr() );
     OutdoorSmallVobsConstantBuffer->UpdateBuffer(
-        float4( Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius,
+        float4( Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius,
             0, 0, 0 ).toPtr() );
     OutdoorVobsConstantBuffer->UpdateBuffer( float4(
         Engine::GAPI->GetRendererState().RendererSettings.OutdoorVobDrawRadius,
@@ -2249,33 +2258,43 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
 
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawSky ) {
         // Draw back of the sky if outdoor
+        TimerMs timerSky( timing.t11 );
         DrawSky();
     }
-
+    timing.t1 = wholeFrametimer.ElapsedTime();
     // Draw world
-    Engine::GAPI->DrawWorldMeshNaive();
-
+    {
+        TimerMs timerDrawWorldMeshNaive( timing.DrawWorldMeshNaiveMs );
+        Engine::GAPI->DrawWorldMeshNaive();
+    }
+    timing.t2 = wholeFrametimer.ElapsedTime();
+    auto startRest = std::chrono::high_resolution_clock::now();
     // Draw HBAO
     if ( Engine::GAPI->GetRendererState().RendererSettings.HbaoSettings.Enabled ) {
+        TimerMs timerHBao( timing.t12 );
         PfxRenderer->DrawHBAO( HDRBackBuffer->GetRenderTargetView() );
         GetContext()->PSSetSamplers( 0, 1, DefaultSamplerState.GetAddressOf() );
     }
     
     // PfxRenderer->RenderDistanceBlur();
 
-    // Draw water surfaces of current frame
-    DrawWaterSurfaces();
+    {
+        TimerMs timerAlphaBlend( timing.t13 );
+        // Draw water surfaces of current frame
+        DrawWaterSurfaces();
 
-    // Draw light-shafts
-    DrawMeshInfoListAlphablended( FrameTransparencyMeshes );
+        // Draw light-shafts
+        DrawMeshInfoListAlphablended( FrameTransparencyMeshes );
 
-    //draw forest / door portals
-    if ( Engine::GAPI->GetRendererState().RendererSettings.DrawG1ForestPortals ) {
-        DrawMeshInfoListAlphablended( FrameTransparencyMeshesPortal );
+        //draw forest / door portals
+        if ( Engine::GAPI->GetRendererState().RendererSettings.DrawG1ForestPortals ) {
+            DrawMeshInfoListAlphablended( FrameTransparencyMeshesPortal );
+        }
+
+        //draw waterfall foam
+        DrawMeshInfoListAlphablended( FrameTransparencyMeshesWaterfall );
     }
 
-    //draw waterfall foam
-    DrawMeshInfoListAlphablended( FrameTransparencyMeshesWaterfall );
 
     // Draw ghosts
     D3D11ENGINE_RENDER_STAGE oldStage = RenderingStage;
@@ -2299,9 +2318,13 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     // TODO: Only get them once!
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawParticleEffects ) {
         std::vector<zCVob*> decals;
-        zCCamera::GetCamera()->Activate();
-        Engine::GAPI->GetVisibleDecalList( decals );
+        {
+            TimerMs timerParticles( timing.t14 );
+            zCCamera::GetCamera()->Activate();
+            Engine::GAPI->GetVisibleDecalList( decals );
 
+        }
+        TimerMs timerParticles2( timing.t15 );
         // Draw stuff like candle-flames
         DrawDecalList( decals, false );
         DrawMQuadMarks();
@@ -2314,8 +2337,11 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
         zBSP_MODE_OUTDOOR )
         PfxRenderer->RenderGodRays();
 
-    // DrawParticleEffects();
-    Engine::GAPI->DrawParticlesSimple();
+    {
+        
+        // DrawParticleEffects();
+        Engine::GAPI->DrawParticlesSimple(*cullingMainCamera.get());
+    }
 
 #if (defined BUILD_GOTHIC_2_6_fix || defined BUILD_GOTHIC_1_08k)
     // Calc weapon/effect trail mesh data
@@ -2323,6 +2349,8 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     // Draw those
     DrawPolyStrips();
 #endif
+
+    timing.t3 = wholeFrametimer.ElapsedTime();
 
     // Draw debug lines
     LineRenderer->Flush();
@@ -2335,6 +2363,61 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
         PfxRenderer->RenderSMAA();
         GetContext()->PSSetSamplers( 0, 1, DefaultSamplerState.GetAddressOf() );
     }
+    if ( Engine::GAPI->GetRendererState().RendererSettings.VisualizeOcclusionBuffersAndShadowMap )
+    {
+        SetDefaultStates();
+        Engine::GAPI->GetRendererState().DepthState.DepthBufferCompareFunc = GothicDepthBufferStateInfo::ECompareFunc::CF_COMPARISON_ALWAYS;
+        Engine::GAPI->GetRendererState().DepthState.SetDirty();
+        UpdateRenderStates();
+        const INT2 whMaincamera = cullingMainCamera->GetResolution();
+        const INT2 whShadow = cullingSun->GetResolution();
+        D3D11_VIEWPORT oldVP;
+        UINT n = 1;
+        GetContext()->RSGetViewports( &n, &oldVP );
+
+        D3D11_VIEWPORT vpMainCamera = {};
+        vpMainCamera.TopLeftX = static_cast<float>(0);
+        vpMainCamera.TopLeftY = static_cast<float>(0);
+        vpMainCamera.Width = static_cast<float>(whMaincamera.x);
+        vpMainCamera.Height = static_cast<float>(whMaincamera.y);
+
+        D3D11_VIEWPORT vpShadow = {};
+        vpShadow.TopLeftX = static_cast<float>(0);
+        vpShadow.TopLeftY = static_cast<float>(whMaincamera.y);
+        vpShadow.Width = static_cast<float>(512);
+        vpShadow.Height = static_cast<float>(512);
+         
+        D3D11_VIEWPORT vpShadowGPU = {};
+        vpShadowGPU.TopLeftX = static_cast<float>(whMaincamera.x);
+        vpShadowGPU.TopLeftY = static_cast<float>(whMaincamera.y);
+        vpShadowGPU.Width = static_cast<float>(512);
+        vpShadowGPU.Height = static_cast<float>(512);
+
+        auto RenderDebugDepth = [this]( const auto& culling, D3D11_VIEWPORT vp ) {
+            GetContext()->RSSetViewports( 1, &vp );
+            D3D11Texture tex = culling->GetVisualizationTexture();
+            tex.BindToPixelShader( 0 );
+            GetShaderManager().GetVShader( "VS_PFX" )->Apply();
+            GetShaderManager().GetPShader( "PS_VisualizeDepth" )->Apply();
+            PfxRenderer->DrawFullScreenQuad();
+        };
+
+        RenderDebugDepth( cullingMainCamera, vpMainCamera );
+        if (cullingSun->GetResolution().x )
+            RenderDebugDepth( cullingSun, vpShadow );
+        {
+            GetContext()->RSSetViewports( 1, &vpShadowGPU );
+            WorldShadowmap1->BindToPixelShader( GetContext().Get(), 0 );
+            GetShaderManager().GetVShader( "VS_PFX" )->Apply();
+            GetShaderManager().GetPShader( "PS_VisualizeDepth" )->Apply();
+            PfxRenderer->DrawFullScreenQuad();
+        }
+
+        GetContext()->RSSetViewports( 1, &oldVP );
+        SetDefaultStates( true );
+    }
+    timing.t4 = wholeFrametimer.ElapsedTime();
+
 
     PresentPending = true;
 
@@ -2373,7 +2456,302 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
 
     // Reset Render States for HUD
     Engine::GAPI->ResetRenderStates();
+    timing.timepointEnd_OnStartWorldRendering = std::chrono::high_resolution_clock::now();
+    timing.OnStartWorldRenderingMs = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointEnd_OnStartWorldRendering - timing.timepointBegin_OnStartWorldRendering).count() * 0.000001f;
+    timing.OnStartWorldRenderRestMs = std::chrono::duration_cast<std::chrono::nanoseconds>(timing.timepointEnd_OnStartWorldRendering - startRest).count() * 0.000001f;
+    timing.t5 = wholeFrametimer.ElapsedTime();
     return XR_SUCCESS;
+}
+
+void D3D11GraphicsEngine::KickCulling()
+{
+    {
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.VisibilityTestMs = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.CollectVisibleVobsMainCameraMs = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.VisibilityTestTriangleInnerMs = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfFrustumTests = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfVisibilityTests = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfVisibilityTestsCulled = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfFrustumTestsCulled = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfAdditionallyCulled = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfMarkedAsVisible = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.VisibilityTestPrepMs = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.MapUnmapMs = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.MapUnmapGlobalMs = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.t6 = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.t7 = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.t8 = 0;
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.t9 = 0;
+    }
+
+    // kmarecki: I'm aware, that there is a clusterfuck with matricies - transposes dozen times for no reason
+    // I apologise, I will clean it up later
+    {
+        const XMMATRIX proj = XMLoadFloat4x4(&Engine::GAPI->GetProjectionMatrix());
+        const XMMATRIX viewProjMatrix = XMMatrixTranspose( XMMatrixMultiply( XMLoadFloat4x4( &Engine::GAPI->GetProjectionMatrix() ), Engine::GAPI->GetViewMatrixXM() ) );
+        const XMMATRIX invView = XMMatrixTranspose(XMMatrixInverse(nullptr, Engine::GAPI->GetViewMatrixXM() ));
+        {
+            TimerMs t( Engine::GAPI->GetTimings().t23 );
+            cullingMainCamera->BeginFrame( 512, 256, 1, viewProjMatrix );
+        }
+        const XMFLOAT3 mainCameraPositionXMFLOAT3 = Engine::GAPI->GetCameraPosition();
+        const __m128 mainCameraPositionM128 = _mm_set_ps( 1, mainCameraPositionXMFLOAT3.z, mainCameraPositionXMFLOAT3.y, mainCameraPositionXMFLOAT3.x );
+
+
+        float radiusVs = 0;
+        XMVECTOR frustumCenterBeforeAdjustmentWs = _mm_set_ps1( 0 );
+        
+        // sun
+        {
+            {
+                // kmarecki:
+                // Shadow projection covering frustum acording to "Stable Rendering of Cascaded Shadow Maps" in ShaderX 6
+                // This code works, but due to wide aspect ratio and big FoV, we are almost in the middle of projection anyway.
+                // Moving projection away, so sphere is touching near plane, gives huge additional range in the middle of the screen, but range is much smaller on view frustum edges.
+                // This results in huge inconsistency of shadow range as we rotate, which sucks, so, untill I do multiple cascades, I'm sticking to old sphere around camera.
+                // 
+                //const XMMATRIX proj = XMLoadFloat4x4( &Engine::GAPI->GetProjectionMatrix() );
+                //const float yScale = proj.r[1].m128_f32[1];
+                //const float xScale = proj.r[0].m128_f32[0];
+
+                //const float aspectRatio = yScale / xScale;
+                //const float tanHalfVFoV = 1.0f / yScale;
+                //const float tanHalfHFoV = tanf( atanf( tanHalfVFoV ) * aspectRatio );
+
+                //const float nearPlane = Toolbox::GetRealNearPlane( proj );
+
+
+                //const float aLimitCascade[2] = { nearPlane, nearPlane + WorldShadowmap1->GetSizeX() * Engine::GAPI->GetRendererState().RendererSettings.WorldShadowRangeScale * 0.15 };
+                //this->cascadeSlideDepth = aLimitCascade[1];
+                //const float xn = aLimitCascade[0] * tanHalfHFoV;
+                //const float xf = aLimitCascade[1] * tanHalfHFoV;
+                //const float yn = aLimitCascade[0] * tanHalfVFoV;
+                //const float yf = aLimitCascade[1] * tanHalfVFoV;
+
+
+                //// pick sphere around slice like in ShaderX
+                //const XMVECTOR aFrustumCornerVs[8] = {
+                //    // near face
+                //    _mm_set_ps(1, aLimitCascade[0],  yn,  xn),
+                //    _mm_set_ps(1, aLimitCascade[0],  yn, -xn),
+                //    _mm_set_ps(1, aLimitCascade[0], -yn,  xn),
+                //    _mm_set_ps(1, aLimitCascade[0], -yn, -xn),
+
+                //    // far face
+                //    _mm_set_ps(1, aLimitCascade[1],  yf,  xf),
+                //    _mm_set_ps(1, aLimitCascade[1],  yf, -xf),
+                //    _mm_set_ps(1, aLimitCascade[1], -yf,  xf),
+                //    _mm_set_ps(1, aLimitCascade[1], -yf, -xf)
+                //};
+
+                //XMVECTOR frustumCenterBeforeAdjustmentVs = _mm_set_ps1( 0 );
+                //for ( int i = 4; i < 8; i++ ) {
+                //    frustumCenterBeforeAdjustmentVs += aFrustumCornerVs[i] * 0.25f;
+                //}
+
+            
+                //for ( int i = 0; i < 8; i++ ) { // kmarecki todo: 0 (wy¿ej 4)
+                //    const float distVs = XMVector3Length( frustumCenterBeforeAdjustmentVs - aFrustumCornerVs[i] ).m128_f32[0];
+
+                //    radiusVs = fmaxf( radiusVs, distVs );
+                //}
+
+                //// Move sphere as far as possible, so near plane is still covered
+                //// Since by desing frustumCenterBeforeAdjustmentVs.xy === 0, then adjusted center of cascade projection is {0, 0, radiusVs, 1}
+                //const XMVECTOR frustumCenterAdjustedVs = _mm_set_ps( 1, radiusVs, 0, 0 );
+            }
+        }
+        
+        
+        // kmarecki: gothic's "static" camera has constant movement few digits after decimal place, which causes precision issues and visible flickering of some shadow map texels.
+        // (to those who would want to debug this: be causius, that entering G3D11's settings completely freezes camera, which removes flickering)
+        // Snapping position mitigates this problem (we could snap to arbitrary precision, as long as we're consistent). I feel bad about it, but I have no better idea.
+        // Unit in Gothic is very small, so it doens't produce any visible snapping.
+        const XMVECTOR frustumCenterAdjustedWs = XMVectorRound( mainCameraPositionM128 );
+        const float shadowProjectionSphereDiameter = WorldShadowmap1->GetSizeX() * Engine::GAPI->GetRendererState().RendererSettings.WorldShadowRangeScale; // it was defined like this before, so I'm keeping it
+        const float shadowProjectionSphereRadius = shadowProjectionSphereDiameter * 0.5f;
+       
+        // https://knarkowicz.wordpress.com/2014/04/16/octahedron-normal-vector-encoding/
+        auto OctWrap = []( float2 v )
+        {
+            const float wrapX = (1.0f - fabsf( v.y )) * (v.x >= 0.f ? 1.f : -1.f);
+            const float wrapY = (1.0f - fabsf( v.x )) * (v.y >= 0.f ? 1.f : -1.f);
+            return float2( wrapX, wrapY );
+        };
+        auto OctEncode = [&OctWrap]( float3 n )
+        {
+            const float divider = fabsf( n.x ) + fabsf( n.y ) + fabsf( n.z );
+            n.x /= divider;
+            n.y /= divider;
+            if ( n.z < 0.f ) {
+                return OctWrap( { n.x, n.y } );
+            } else {
+                return float2( n.x, n.y );
+            }
+        };
+
+        auto OctDecode = []( float2 f ) {
+            float3 n = float3( f.x, f.y, 1.f - fabsf( f.x ) - fabsf( f.y ) );
+            float t = fmaxf( -n.z, 0.f );
+            n.x += n.x >= 0.f ? -t : t;
+            n.y += n.y >= 0.f ? -t : t;
+            XMVECTOR resultNotNormalized = _mm_set_ps( 0, n.z, n.y, n.x );
+            return XMVector3Normalize( resultNotNormalized );
+        };
+        
+        auto DiscretizeDirection = [&OctEncode, OctDecode]( float3 direction, float numberOfSteps ) {
+            // packing normals and discretization of direction are the same thing
+            const float2 oct = OctEncode( direction );
+            const float x = roundf( oct.x * numberOfSteps ) / numberOfSteps;
+            const float y = roundf( oct.y * numberOfSteps ) / numberOfSteps;
+            return OctDecode( { x, y } );
+        };
+
+        const XMVECTOR sunDir = DiscretizeDirection( Engine::GAPI->GetSky()->GetAtmosphereCB().AC_LightPos, 128 );
+
+        const XMVECTOR lookAt = frustumCenterAdjustedWs;
+        const XMFLOAT3 lookAtFloat3 = { lookAt.m128_f32[0], lookAt.m128_f32[1], lookAt.m128_f32[2] };
+        const XMFLOAT3 dirFloat3 = { sunDir.m128_f32[0], sunDir.m128_f32[1], sunDir.m128_f32[2] };
+        const __m128 worldAABBMin = g_octree->GetAABBMin();
+        const __m128 worldAABBMax = g_octree->GetAABBMax();
+        float tEnter;
+        float tExit;
+        Toolbox::IntersectBox( XMFLOAT3(worldAABBMin.m128_f32), XMFLOAT3(worldAABBMax.m128_f32), lookAtFloat3, dirFloat3, tEnter, tExit );
+        const FXMVECTOR shadowCameraPos = _mm_add_ps( lookAt, _mm_mul_ps( sunDir, _mm_set_ps1( tExit ) ) );
+
+
+        // Create shadowmap view-matrix
+        const XMVECTORF32 c_XM_Up = { { { 0, 1, 0, 0 } } };
+        XMMATRIX crViewRepl = XMMatrixTranspose( XMMatrixLookAtRH( shadowCameraPos, lookAt, c_XM_Up ) );
+
+        // calculate tight near and far
+        const XMVECTOR frustumCenterAdjustedViewShadowSpace = XMVector3TransformCoord( frustumCenterAdjustedWs, XMMatrixTranspose(crViewRepl) );
+        const float nearPlaneSun = fabsf(frustumCenterAdjustedViewShadowSpace.m128_f32[2]) - shadowProjectionSphereRadius;
+        const float farPlaneSun = fabsf(frustumCenterAdjustedViewShadowSpace.m128_f32[2]) + shadowProjectionSphereRadius;
+
+        // kmarecki todo: unfuck this mess with matrices later
+        crViewRepl = XMMatrixMultiply( XMMatrixScaling( -1, 1, 1 ), crViewRepl );
+
+        // kmarecki:
+        // For shadow map rendering we want tight projection to have proper precision (for now leaving depth bounds are they used to be, i.e. sphere around player)
+        // BUT with depth clip (and near plane culling) disabled so objects before near plane gets rasterized, but flatten to near plane depth. (https://therealmjp.github.io/posts/shadow-maps/ "Disabling Z Clipping")
+        // For culling we want near plane just outside all geometry (using worlds bounding box, so if You fly with cheats outside world's BB, You're shadow won't get rendered)
+        // so everyting is properly taken into account and we can cull properly.
+        // For culling using reverse-z, as Intel's rasterizer needs that. Leaving rendering shadow map with 0-near 1-far as used to be.
+
+        XMMATRIX projectionSunRendering =
+            XMMatrixTranspose( XMMatrixOrthographicRH(
+                shadowProjectionSphereRadius *2,
+                shadowProjectionSphereRadius *2,
+                nearPlaneSun,
+                farPlaneSun
+            ) );
+        XMMATRIX projectionSunCulling =
+            XMMatrixTranspose( XMMatrixOrthographicRH(
+                shadowProjectionSphereRadius *2,
+                shadowProjectionSphereRadius *2,
+                farPlaneSun,
+                0
+            ) );
+
+        XMMATRIX viewProjectionSunCulling = XMMatrixTranspose( XMMatrixMultiply( projectionSunCulling, crViewRepl ) );
+        {
+            // texel snapping
+            const float shadowMapSize = float(Engine::GAPI->GetRendererState().RendererSettings.ShadowMapSize);
+            const XMVECTOR fakeTextureSpaceShadowOrigin = XMVector2Transform( _mm_set_ps( 1, 0, 0, 0 ), (viewProjectionSunCulling) ) / 2.f * shadowMapSize;
+            const XMVECTOR fakeTextureSpaceShadowOriginRounded = XMVectorRound( fakeTextureSpaceShadowOrigin );
+            const XMVECTOR ndcRoundedOffset = (fakeTextureSpaceShadowOriginRounded - fakeTextureSpaceShadowOrigin) * 2.f / shadowMapSize;
+
+            projectionSunRendering.r[0].m128_f32[3] += ndcRoundedOffset.m128_f32[0];
+            projectionSunRendering.r[1].m128_f32[3] += ndcRoundedOffset.m128_f32[1];
+            projectionSunCulling.r[0].m128_f32[3] += ndcRoundedOffset.m128_f32[0];
+            projectionSunCulling.r[1].m128_f32[3] += ndcRoundedOffset.m128_f32[1];
+
+            viewProjectionSunCulling = XMMatrixTranspose( XMMatrixMultiply( projectionSunCulling, crViewRepl ) );
+        }
+
+
+        // save the stuff for the begining of shadow rendering submission, as it used to be
+        this->viewMatrixShadow = crViewRepl;
+        this->projectionMatrixShadowRendering = projectionSunRendering;
+        this->cameraPosShadow = shadowCameraPos;
+        this->lookAtShadow = lookAt;
+
+
+
+        XMVECTOR playerPosition = Engine::GAPI->GetPlayerVob() != nullptr ? Engine::GAPI->GetPlayerVob()->GetPositionWorldXM() : XMVectorSet( FLT_MAX, FLT_MAX, FLT_MAX, 0 );
+        FXMVECTOR cameraPosition = Engine::GAPI->GetCameraPositionXM();
+
+        // Take cameraposition if we are freelooking
+        if ( zCCamera::IsFreeLookActive() )
+            playerPosition = cameraPosition;
+
+        {
+            counterRenderMainCamera      = std::make_unique<JobSystem::Counter>( 1 );
+            counterCollectVobsMainCamera = std::make_unique<JobSystem::Counter>( 1 );
+            counterCollectMobsMainCamera = std::make_unique<JobSystem::Counter>( 1 );
+            counterCollectLights         = std::make_unique<JobSystem::Counter>( 1 );
+
+            payloadMainCamera.pOcclusionCulling = cullingMainCamera.get();
+            payloadMainCamera.pRenderOccludersAllocationCache = &RenderOccludersAllocationCacheMainCamera;
+            payloadMainCamera.pCollectVisibleVobsAllocationCache = &CollectVisibleVobsAllocationCacheMainCamera;
+            payloadMainCamera.pCullingMetadata = &cullingMetadataMainCamera;
+            payloadMainCamera.pTimings = &Engine::GAPI->GetTimings();
+            payloadMainCamera.pCounterRender        = counterRenderMainCamera.get();
+            payloadMainCamera.pCounterCollectVobs   = counterCollectVobsMainCamera.get();
+            payloadMainCamera.pCounterCollectMobs   = counterCollectMobsMainCamera.get();
+            payloadMainCamera.pCounterCollectLights = counterCollectLights.get();
+            payloadMainCamera.mainCameraPosition = mainCameraPositionM128;
+            payloadMainCamera.viewCameraPosition = mainCameraPositionM128;
+            payloadMainCamera.playerPosition = playerPosition;
+            payloadMainCamera.occluderRange = 15'000;
+            payloadMainCamera.timePointKickTime = std::chrono::high_resolution_clock::now();
+
+            JobSystem::Declaration decl;
+            decl.m_param = &payloadMainCamera;
+            decl.m_pCounter = counterRenderMainCamera.get();
+            decl.m_pEntryPoint = JobRenderOccludersMainCameraAndKickRest;
+            decl.m_priority = JobSystem::Priority::HIGH;
+            //JobRenderOccludersMainCameraAndKickRest( &payloadMainCamera );
+            g_jobSystem.KickJob( decl );
+
+        }
+
+        {
+            counterRenderShadow      = std::make_unique <JobSystem::Counter>( 1 );
+            counterCollectVobsShadow = std::make_unique <JobSystem::Counter>( 1 );
+            counterCollectMobsShadow = std::make_unique <JobSystem::Counter>( 1 );
+
+            {
+                TimerMs t( Engine::GAPI->GetTimings().t24 );
+                cullingSun->BeginFrame( 1024, 1024, 0, viewProjectionSunCulling );
+            }
+
+            payloadShadow.pOcclusionCulling = cullingSun.get();
+            payloadShadow.pRenderOccludersAllocationCache = &RenderOccludersAllocationCacheShadow;
+            payloadShadow.pCollectVisibleVobsAllocationCache = &CollectVisibleVobsAllocationCacheShadow;
+            payloadShadow.pCullingMetadata = &cullingMetadataShadow;
+            payloadShadow.pTimings = &Engine::GAPI->GetTimings();
+            payloadShadow.pCounterRender = counterRenderShadow.get();
+            payloadShadow.pCounterCollectVobs = counterCollectVobsShadow.get();
+            payloadShadow.pCounterCollectMobs = counterCollectMobsShadow.get();
+            payloadShadow.pCounterCollectLights = nullptr; // not used for shadows
+            payloadShadow.mainCameraPosition = mainCameraPositionM128;
+            payloadShadow.viewCameraPosition = shadowCameraPos;
+            payloadShadow.playerPosition = playerPosition;
+            payloadShadow.occluderRange = FLT_MAX; // we never wait for shadow map culling, so we can go with full range to cull as much as possible
+            payloadShadow.timePointKickTime = std::chrono::high_resolution_clock::now();
+
+            JobSystem::Declaration decl;
+            decl.m_param = &payloadShadow;
+            decl.m_pCounter = counterRenderShadow.get();
+            decl.m_pEntryPoint = JobRenderOccludersShadowAndKickRest;
+            decl.m_priority = JobSystem::Priority::LOW;
+            //JobRenderOccludersShadowAndKickRest( decl.m_param );
+            g_jobSystem.KickJob( decl );
+        }
+
+    }
 }
 
 void D3D11GraphicsEngine::SetupVS_ExMeshDrawCall() {
@@ -2430,49 +2808,6 @@ void D3D11GraphicsEngine::SetupPerInstanceConstantBuffer( int slot ) {
 bool SectionRenderlistSortCmp( std::pair<float, WorldMeshSectionInfo*>& a,
     std::pair<float, WorldMeshSectionInfo*>& b ) {
     return a.first < b.first;
-}
-
-/** Test draw world */
-void D3D11GraphicsEngine::TestDrawWorldMesh() {
-    static std::vector<WorldMeshSectionInfo*> renderList; renderList.clear();
-    Engine::GAPI->CollectVisibleSections( renderList );
-
-    DistortionTexture->BindToPixelShader( 0 );
-
-    DrawVertexBufferIndexedUINT(
-        Engine::GAPI->GetWrappedWorldMesh()->MeshVertexBuffer,
-        Engine::GAPI->GetWrappedWorldMesh()->MeshIndexBuffer, 0, 0 );
-
-    for ( auto const& renderItem : renderList ) {
-        for ( auto const& mesh : renderItem->WorldMeshesByCustomTexture ) {
-            if ( mesh.first ) {
-                mesh.first->BindToPixelShader( 0 );
-            }
-
-            for ( unsigned int i = 0; i < mesh.second.size(); i++ ) {
-                // Draw from wrapped mesh
-                DrawVertexBufferIndexedUINT( nullptr, nullptr,
-                    mesh.second[i]->Indices.size(),
-                    mesh.second[i]->BaseIndexLocation );
-            }
-        }
-
-        for ( auto const& mesh : renderItem->WorldMeshesByCustomTextureOriginal ) {
-            if ( mesh.first && mesh.first->GetTexture() ) {
-                if ( mesh.first->GetTexture()->CacheIn( 0.6f ) == zRES_CACHED_IN )
-                    mesh.first->GetTexture()->Bind( 0 );
-                else
-                    continue;
-            }
-
-            for ( unsigned int i = 0; i < mesh.second.size(); i++ ) {
-                // Draw from wrapped mesh
-                DrawVertexBufferIndexedUINT( nullptr, nullptr,
-                    mesh.second[i]->Indices.size(),
-                    mesh.second[i]->BaseIndexLocation );
-            }
-        }
-    }
 }
 
 // Sets the color space for the swap chain in order to handle HDR output.
@@ -2570,7 +2905,7 @@ void D3D11GraphicsEngine::UpdateColorSpace_SwapChain4()
 
 /** Draws a list of mesh infos */
 XRESULT D3D11GraphicsEngine::DrawMeshInfoListAlphablended(
-    const std::vector<std::pair<MeshKey, MeshInfo*>>& list ) {
+    const std::vector<std::pair<MeshKey, const MeshInfo*>>& list ) {
     if ( list.empty() ) {
         return XR_SUCCESS;
     }
@@ -2604,11 +2939,6 @@ XRESULT D3D11GraphicsEngine::DrawMeshInfoListAlphablended(
     ActiveVS->GetConstantBuffer()[1]->BindToVertexShader( 1 );
 
     InfiniteRangeConstantBuffer->BindToPixelShader( 3 );
-
-    // Bind wrapped mesh vertex buffers
-    DrawVertexBufferIndexedUINT(
-        Engine::GAPI->GetWrappedWorldMesh()->MeshVertexBuffer,
-        Engine::GAPI->GetWrappedWorldMesh()->MeshIndexBuffer, 0, 0 );
 
     int lastAlphaFunc = 0;
 
@@ -2663,8 +2993,7 @@ XRESULT D3D11GraphicsEngine::DrawMeshInfoListAlphablended(
             texture->CacheIn( 0.6f );
 
             // Draw the section-part
-            DrawVertexBufferIndexedUINT( nullptr, nullptr, meshInfo->Indices.size(),
-                meshInfo->BaseIndexLocation );
+            DrawVertexBufferIndexed( meshInfo->MeshVertexBuffer, meshInfo->MeshIndexBuffer, meshInfo->Indices.size() );
 
         }
     }
@@ -2681,8 +3010,7 @@ XRESULT D3D11GraphicsEngine::DrawMeshInfoListAlphablended(
     for ( auto const& [meshKey, meshInfo] : list ) {
         if ( meshKey.Material->GetAniTexture() != nullptr && meshKey.Info->MaterialType != MaterialInfo::MT_Portal ) {
             // Draw the section-part
-            DrawVertexBufferIndexedUINT( nullptr, nullptr, meshInfo->Indices.size(),
-                meshInfo->BaseIndexLocation );
+            DrawVertexBufferIndexed( meshInfo->MeshVertexBuffer, meshInfo->MeshIndexBuffer, meshInfo->Indices.size() );
         }
     }
 
@@ -2723,83 +3051,125 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
     
     InfiniteRangeConstantBuffer->BindToPixelShader( 3 );
 
-    static std::vector<WorldMeshSectionInfo*> renderList; renderList.clear();
-    Engine::GAPI->CollectVisibleSections( renderList );
+    {
+        TimerMs timer( Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForRenderMainCameraMs );
+        g_jobSystem.WaitForCounter( counterRenderMainCamera.get() );
+    }
+ 
+    struct WorldMeshSectionInfoDistance {
+        WorldMeshSectionInfo* worldSectionInfo = nullptr;
+        float distanceToCameraSquared = 0;
+    };
 
-    MeshInfo* meshInfo = Engine::GAPI->GetWrappedWorldMesh();
-    DrawVertexBufferIndexedUINT( meshInfo->MeshVertexBuffer, meshInfo->MeshIndexBuffer, 0, 0 );
+    
+    const XMFLOAT3 camPos = Engine::GAPI->GetCameraPosition();
+    const __m128 camPosM128 = { camPos.x, camPos.y, camPos.z, 1 };
 
-    static std::vector<std::pair<MeshKey, WorldMeshInfo*>> meshList;
-    auto CompareMesh = []( std::pair<MeshKey, WorldMeshInfo*>& a, std::pair<MeshKey, WorldMeshInfo*>& b ) -> bool { return a.first.Texture < b.first.Texture; };
+    struct MeshKey_MI_Distance {
+        MeshKey_MI_Distance( MeshKey meshKey, const MeshInfo* meshInfo, float distance ) : meshKey( meshKey ), meshInfo( meshInfo ), distance( distance ) {}
+        MeshKey meshKey;
+        const MeshInfo* meshInfo;
+        float distance;
+    };
+
+    static std::vector<MeshKey_MI_Distance> meshList;
+    auto CompareMesh = [&]( const MeshKey_MI_Distance& lhs, const MeshKey_MI_Distance& rhs ) {
+        if ( lhs.distance == rhs.distance ) // only happen when we are inside BB, so distance is 0, but whathever
+            return lhs.meshKey.Texture < rhs.meshKey.Texture;
+        return lhs.distance > rhs.distance;
+    };
 
     GetContext()->IASetPrimitiveTopology( D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
     GetContext()->DSSetShader( nullptr, nullptr, 0 );
     GetContext()->HSSetShader( nullptr, nullptr, 0 );
 
-    for ( auto const& renderItem : renderList ) {
-        for ( auto const& worldMesh : renderItem->WorldMeshes ) {
-            if ( worldMesh.first.Material ) {
-                zCTexture* aniTex = worldMesh.first.Material->GetTexture();
-                if ( !aniTex ) continue;
-
-                // Check surface type
-                if ( worldMesh.first.Info->MaterialType == MaterialInfo::MT_Water ) {
-                    FrameWaterSurfaces[aniTex].push_back( worldMesh.second );
-                    continue;
-                }
-
-                if ( aniTex->CacheIn( 0.6f ) != zRES_CACHED_IN ) {
-                    continue;
-                }
-
-                // Check if the animated texture and the registered textures are the
-                // same
-                MeshKey key = worldMesh.first;
-                if ( worldMesh.first.Texture != aniTex ) {
-                    key.Texture = aniTex;
-                }
-
-                if ( worldMesh.first.Info->MaterialType == MaterialInfo::MT_Portal ) {
-                    FrameTransparencyMeshesPortal.push_back( worldMesh );
-                    continue;
-                } else if ( worldMesh.first.Info->MaterialType == MaterialInfo::MT_WaterfallFoam ) {
-                    FrameTransparencyMeshesWaterfall.push_back( worldMesh );
-                    continue;
-                }
-
-                // Check for alphablending
-                if ( worldMesh.first.Material->GetAlphaFunc() > zMAT_ALPHA_FUNC_NONE &&
-                    worldMesh.first.Material->GetAlphaFunc() != zMAT_ALPHA_FUNC_TEST ) {
-                    FrameTransparencyMeshes.push_back( worldMesh );
-                } else {
-                    // Create a new pair using the animated texture
-                    meshList.emplace_back( key, worldMesh.second );
-                    std::push_heap( meshList.begin(), meshList.end(), CompareMesh );
-                }
-            }
-        }
-    }
-
     // Draw depth only
+
+
     if ( Engine::GAPI->GetRendererState().RendererSettings.DoZPrepass ) {
         GetContext()->PSSetShader( nullptr, nullptr, 0 );
 
-        for ( auto const& mesh : meshList ) {
-            zCTexture* texture;
-            if ( ( texture = mesh.first.Texture ) == nullptr ) continue;
+        for ( const Octree* nodeVisible : CollectVisibleVobsAllocationCacheMainCamera.visibleNodes ) {
+            for ( const WorldMeshInfoMaterialInfo worldMesh : nodeVisible->GetWorldMeshes() ) {
 
-            if ( texture->HasAlphaChannel() )
-                continue;  // Don't pre-render stuff with alpha channel
+                zCTexture* texture = worldMesh.m_meshKey.Texture;
+                if ( texture == nullptr ) continue;
 
-            if ( mesh.first.Info->MaterialType == MaterialInfo::MT_Water )
-                continue;  // Don't pre-render water
+                if ( texture->HasAlphaChannel() )
+                    continue;  // Don't pre-render stuff with alpha channel
 
-#if ENABLE_TESSELATION > 0
-            if ( mesh.second->TesselationSettings.buffer.VT_TesselationFactor > 0.0f )
-                continue;  // Don't pre-render tesselated surfaces
-#endif
+                if ( worldMesh.m_meshKey.Info->MaterialType == MaterialInfo::MT_Water )
+                    continue;  // Don't pre-render water
 
-            DrawVertexBufferIndexedUINT( nullptr, nullptr, mesh.second->Indices.size(), mesh.second->BaseIndexLocation );
+                // kmarecki: culling done twice, but depth prepass is disabled by default AND CPU overhead is negligible anyway
+                const __m128 aabbMin = worldMesh.m_mi->aabbMin;
+                const __m128 aabbMax = worldMesh.m_mi->aabbMax;
+                if ( !cullingMainCamera->IsVisible<OcclusionCulling::CameraType::MainCamera>( aabbMin, aabbMax ) )
+                    continue;
+
+                DrawVertexBufferIndexed( worldMesh.m_mi->MeshVertexBuffer,
+                    worldMesh.m_mi->MeshIndexBuffer,
+                    worldMesh.m_mi->Indices.size());
+            }
+        }
+
+    }
+
+    {
+        auto ProcessWorldMesh = [&](const MeshInfo* mi, const MeshKey meshKey) {
+            if ( meshKey.Material ) {
+                zCTexture* aniTex = meshKey.Material->GetTexture();
+                if ( !aniTex ) return;
+
+                if ( aniTex->CacheIn( 0.6f ) != zRES_CACHED_IN )
+                    return;
+
+                const __m128 aabbMin = mi->aabbMin;
+                const __m128 aabbMax = mi->aabbMax;
+                if ( !cullingMainCamera->IsVisible<OcclusionCulling::CameraType::MainCamera>( aabbMin, aabbMax ) )
+                    return;
+
+                // Check surface type
+                if ( meshKey.Info->MaterialType == MaterialInfo::MT_Water ) {
+                    FrameWaterSurfaces[aniTex].push_back( mi );
+                    return;
+                }
+
+                // kmarecki: this is from initial Degenerated's commit, seems to be not needed
+                {
+                    // Check if the animated texture and the registered textures are the
+                    // same
+                    /*if ( meshKey.Texture != aniTex ) {
+                        meshKey.Texture = aniTex;
+                    }*/
+                }
+
+                const XMFLOAT2 distXZ_XYZ_Squared = ComputePointAABBDistanceSquaredpacked( camPosM128, aabbMin, aabbMax );
+                if ( meshKey.Info->MaterialType == MaterialInfo::MT_Portal ) {
+                    FrameTransparencyMeshesPortal.push_back( { meshKey, mi } );
+                    return;
+                } else if ( meshKey.Info->MaterialType == MaterialInfo::MT_WaterfallFoam ) {
+                    FrameTransparencyMeshesWaterfall.push_back( { meshKey, mi } );
+                    return;
+                }
+
+                // Check for alphablending
+                if ( meshKey.Material->GetAlphaFunc() > zMAT_ALPHA_FUNC_NONE &&
+                    meshKey.Material->GetAlphaFunc() != zMAT_ALPHA_FUNC_TEST ) {
+                    FrameTransparencyMeshes.push_back( { meshKey, mi } );
+                } else {
+                    // Create a new pair using the animated texture
+                    meshList.emplace_back( meshKey, mi, distXZ_XYZ_Squared.y );
+                    std::push_heap( meshList.begin(), meshList.end(), CompareMesh );
+                }
+            }
+        };
+        TimerMs timerPushHeap( Engine::GAPI->GetTimings().t21 );
+
+        for ( const Octree* nodeVisible : CollectVisibleVobsAllocationCacheMainCamera.visibleNodes ) {
+            for ( const WorldMeshInfoMaterialInfo worldMesh : nodeVisible->GetWorldMeshes() ) {
+                ProcessWorldMesh( worldMesh.m_mi, worldMesh.m_meshKey );
+            }
         }
     }
 
@@ -2812,19 +3182,20 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
         Engine::GAPI->GetRendererState().RendererSettings.AllowWorldMeshTesselation;
 #endif
 
+    const auto start = std::chrono::high_resolution_clock::now();
     // Now draw the actual pixels
     zCTexture* bound = nullptr;
     MaterialInfo* boundInfo = nullptr;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> boundNormalmap;
+    TimerMs worldSubmition( Engine::GAPI->GetTimings().t22 );
     while ( !meshList.empty() ) {
         auto const& mesh = meshList.front();
-
         int indicesNumMod = 1;
-        if ( mesh.first.Texture != bound &&
+        if ( mesh.meshKey.Texture != bound &&
             Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh > 1 ) {
-            MyDirectDrawSurface7* surface = mesh.first.Texture->GetSurface();
+            MyDirectDrawSurface7* surface = mesh.meshKey.Texture->GetSurface();
             ID3D11ShaderResourceView* srv[3];
-            MaterialInfo* info = mesh.first.Info;
+            MaterialInfo* info = mesh.meshKey.Info;
 
             // Get diffuse and normalmap
             srv[0] = surface->GetEngineTexture()->GetShaderResourceView().Get();
@@ -2853,8 +3224,8 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
             GetContext()->PSSetShaderResources( 0, 3, srv );
 
             // Get the right shader for it
-            BindShaderForTexture( mesh.first.Texture, false,
-                mesh.first.Material->GetAlphaFunc() );
+            BindShaderForTexture( mesh.meshKey.Texture, false,
+                mesh.meshKey.Material->GetAlphaFunc() );
 
             if ( info ) {
                 if ( !info->Constantbuffer ) info->UpdateConstantbuffer();
@@ -2865,7 +3236,7 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
                 //mesh.first.Texture->CacheIn( 0.6f );
                 boundInfo = info;
             }
-            bound = mesh.first.Texture;
+            bound = mesh.meshKey.Texture;
 
 #if ENABLE_TESSELATION > 0
             // Bind normalmap to HDS
@@ -2924,261 +3295,20 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
             } else
 #endif
             {
-                DrawVertexBufferIndexed( mesh.second->MeshVertexBuffer,
-                    mesh.second->MeshIndexBuffer,
-                    mesh.second->Indices.size() );
+                DrawVertexBufferIndexed( mesh.meshInfo->MeshVertexBuffer,
+                    mesh.meshInfo->MeshIndexBuffer,
+                    mesh.meshInfo->Indices.size() );
             }
         }
 
         std::pop_heap( meshList.begin(), meshList.end(), CompareMesh );
         meshList.pop_back();
     }
-
+    const auto stop = std::chrono::high_resolution_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start);
+    Engine::GAPI->GetRendererState().RendererInfo.Timing.timer1 = duration.count() * 0.000001f;
     // TODO: TODO: Remove DrawWorldMeshNaive finally and put this into a proper
     // location!
-    UpdateOcclusion();
-
-    return XR_SUCCESS;
-}
-
-/** Draws the world mesh */
-XRESULT D3D11GraphicsEngine::DrawWorldMeshW( bool noTextures ) {
-    if ( !Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh )
-        return XR_SUCCESS;
-
-    float3 camPos = Engine::GAPI->GetCameraPosition();
-
-    // Engine::GAPI->SetFarPlane(DEFAULT_FAR_PLANE);
-
-    INT2 camSection = WorldConverter::GetSectionOfPos( camPos );
-
-    XMMATRIX view = Engine::GAPI->GetViewMatrixXM();
-
-    // Setup renderstates
-    Engine::GAPI->GetRendererState().RasterizerState.SetDefault();
-    Engine::GAPI->GetRendererState().RasterizerState.CullMode = GothicRasterizerStateInfo::CM_CULL_BACK;
-    Engine::GAPI->GetRendererState().RasterizerState.SetDirty();
-
-    Engine::GAPI->GetRendererState().DepthState.SetDefault();
-    Engine::GAPI->GetRendererState().DepthState.SetDirty();
-
-    Engine::GAPI->ResetWorldTransform();
-    Engine::GAPI->SetViewTransformXM( view );
-
-    // Set shader
-    SetActivePixelShader( "PS_AtmosphereGround" );
-    auto nrmPS = ActivePS;
-    SetActivePixelShader( "PS_World" );
-    auto defaultPS = ActivePS;
-    SetActiveVertexShader( "VS_Ex" );
-    auto vsEx = ActiveVS;
-
-    // Set constant buffer
-    ActivePS->GetConstantBuffer()[0]->UpdateBuffer(
-        &Engine::GAPI->GetRendererState().GraphicsState );
-    ActivePS->GetConstantBuffer()[0]->BindToPixelShader( 0 );
-
-    GSky* sky = Engine::GAPI->GetSky();
-    ActivePS->GetConstantBuffer()[1]->UpdateBuffer( &sky->GetAtmosphereCB() );
-    ActivePS->GetConstantBuffer()[1]->BindToPixelShader( 1 );
-
-    if ( Engine::GAPI->GetRendererState().RendererSettings.WireframeWorld ) {
-        Engine::GAPI->GetRendererState().RasterizerState.Wireframe = true;
-    }
-
-    // Init drawcalls
-    SetupVS_ExMeshDrawCall();
-    SetupVS_ExConstantBuffer();
-
-    ActiveVS->GetConstantBuffer()[1]->UpdateBuffer( &XMMatrixIdentity() );
-    ActiveVS->GetConstantBuffer()[1]->BindToVertexShader( 1 );
-
-    InfiniteRangeConstantBuffer->BindToPixelShader( 3 );
-
-    int numSections = 0;
-    int sectionViewDist =
-        Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius;
-
-    static std::vector<WorldMeshSectionInfo*> renderList; renderList.clear();
-    Engine::GAPI->CollectVisibleSections( renderList );
-
-    // Static, so we can clear the lists but leave the hashmap intact
-    static std::unordered_map<
-        zCTexture*, std::pair<MaterialInfo*, std::vector<WorldMeshInfo*>>>
-        meshesByMaterial;
-    static zCMesh* startMesh =
-        Engine::GAPI->GetLoadedWorldInfo()->BspTree->GetMesh();
-
-    if ( startMesh != Engine::GAPI->GetLoadedWorldInfo()->BspTree->GetMesh() ) {
-        meshesByMaterial.clear();  // Happens on world change
-        startMesh = Engine::GAPI->GetLoadedWorldInfo()->BspTree->GetMesh();
-    }
-
-    std::vector<MeshInfo*> WaterSurfaces;
-
-    for ( std::vector<WorldMeshSectionInfo*>::iterator itr = renderList.begin();
-        itr != renderList.end(); itr++ ) {
-        numSections++;
-        for ( std::map<MeshKey, WorldMeshInfo*>::iterator it =
-            (*itr)->WorldMeshes.begin();
-            it != (*itr)->WorldMeshes.end(); ++it ) {
-            if ( it->first.Material ) {
-                auto& p = meshesByMaterial[it->first.Material->GetTexture()];
-                p.second.emplace_back( it->second );
-
-                if ( !p.first ) {
-                    p.first = Engine::GAPI->GetMaterialInfoFrom(
-                        it->first.Material->GetTextureSingle() );
-                }
-            } else {
-                meshesByMaterial[nullptr].second.emplace_back( it->second );
-                meshesByMaterial[nullptr].first =
-                    Engine::GAPI->GetMaterialInfoFrom( nullptr );
-            }
-        }
-    }
-
-    // Bind wrapped mesh vertex buffers
-    DrawVertexBufferIndexedUINT(
-        Engine::GAPI->GetWrappedWorldMesh()->MeshVertexBuffer,
-        Engine::GAPI->GetWrappedWorldMesh()->MeshIndexBuffer, 0, 0 );
-
-    for ( auto&& textureInfo : meshesByMaterial ) {
-        if ( textureInfo.second.second.empty() ) continue;
-
-        if ( !textureInfo.first ) {
-            DistortionTexture->BindToPixelShader( 0 );
-        } else {
-            MaterialInfo* info = textureInfo.second.first;
-            if ( !info->Constantbuffer ) info->UpdateConstantbuffer();
-
-            // Check surface type
-            if ( info->MaterialType == MaterialInfo::MT_Water ) {
-                FrameWaterSurfaces[textureInfo.first] = textureInfo.second.second;
-                textureInfo.second.second.resize( 0 );
-                continue;
-            }
-
-            info->Constantbuffer->BindToPixelShader( 2 );
-
-            // Bind texture
-            if ( textureInfo.first->CacheIn( 0.6f ) == zRES_CACHED_IN )
-                textureInfo.first->Bind( 0 );
-            else
-                continue;
-
-            // Querry the second texture slot to see if there is a normalmap bound
-            {
-                wrl::ComPtr<ID3D11ShaderResourceView> nrmmap;
-                GetContext()->PSGetShaderResources( 1, 1, nrmmap.GetAddressOf() );
-                if ( !nrmmap.Get() ) {
-                    if ( ActivePS != defaultPS ) {
-                        ActivePS = defaultPS;
-                        ActivePS->Apply();
-                    }
-                } else {
-                    if ( ActivePS != nrmPS ) {
-                        ActivePS = nrmPS;
-                        ActivePS->Apply();
-                    }
-                }
-            }
-            // Check for overwrites
-            // TODO: This is slow, sort this!
-            if ( !info->VertexShader.empty() ) {
-                SetActiveVertexShader( info->VertexShader );
-                if ( ActiveVS ) ActiveVS->Apply();
-            } else if ( ActiveVS != vsEx ) {
-                ActiveVS = vsEx;
-                ActiveVS->Apply();
-            }
-
-            if ( !info->TesselationShaderPair.empty() ) {
-                info->Constantbuffer->BindToDomainShader( 2 );
-
-                GetContext()->IASetPrimitiveTopology(
-                    D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST );
-
-                auto hd =
-                    ShaderManager->GetHDShader( info->TesselationShaderPair );
-                if ( hd ) hd->Apply();
-
-                ActiveHDS = hd;
-
-                DefaultHullShaderConstantBuffer hscb = {};
-
-                // convert to EdgesPerScreenHeight
-                hscb.H_EdgesPerScreenHeight =
-                    GetResolution().y / Engine::GAPI->GetRendererState().RendererSettings.TesselationFactor;
-                hscb.H_Proj11 =
-                    Engine::GAPI->GetRendererState().TransformState.TransformProj._22;
-                hscb.H_GlobalTessFactor = Engine::GAPI->GetRendererState().RendererSettings.TesselationFactor;
-                hscb.H_ScreenResolution = float2( GetResolution().x, GetResolution().y );
-                hscb.H_FarPlane = Engine::GAPI->GetFarPlane();
-                hd->GetConstantBuffer()[0]->UpdateBuffer( &hscb );
-                hd->GetConstantBuffer()[0]->BindToHullShader( 1 );
-
-            } else if ( ActiveHDS ) {
-                ActiveHDS = nullptr;
-
-                // Bind wrapped mesh vertex buffers
-                DrawVertexBufferIndexedUINT(
-                    Engine::GAPI->GetWrappedWorldMesh()->MeshVertexBuffer,
-                    Engine::GAPI->GetWrappedWorldMesh()->MeshIndexBuffer, 0, 0 );
-                GetContext()->IASetPrimitiveTopology( D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
-                D3D11HDShader::Unbind();
-            }
-
-            if ( !info->PixelShader.empty() ) {
-                SetActivePixelShader( info->PixelShader );
-                if ( ActivePS ) ActivePS->Apply();
-
-            } else if ( ActivePS != defaultPS && ActivePS != nrmPS ) {
-                // Querry the second texture slot to see if there is a normalmap bound
-                Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nrmmap;
-                GetContext()->PSGetShaderResources( 1, 1, nrmmap.GetAddressOf() );
-                if ( !nrmmap.Get() ) {
-                    if ( ActivePS != defaultPS ) {
-                        ActivePS = defaultPS;
-                        ActivePS->Apply();
-                    }
-                } else {
-                    if ( ActivePS != nrmPS ) {
-                        ActivePS = nrmPS;
-                        ActivePS->Apply();
-                    }
-                    nrmmap->Release();
-                }
-            }
-        }
-
-        if ( ActiveHDS ) {
-            for ( auto&& itr = textureInfo.second.second.begin(); itr != textureInfo.second.second.end(); itr++ ) {
-                DrawVertexBufferIndexed( (*itr)->MeshVertexBuffer,
-                    (*itr)->MeshIndexBuffer,
-                    (*itr)->Indices.size() );
-            }
-        } else {
-            for ( auto&& itr = textureInfo.second.second.begin(); itr != textureInfo.second.second.end(); itr++ ) {
-                // Draw from wrapped mesh
-                DrawVertexBufferIndexedUINT( nullptr, nullptr, (*itr)->Indices.size(), (*itr)->BaseIndexLocation );
-            }
-        }
-
-        Engine::GAPI->GetRendererState().RendererInfo.WorldMeshDrawCalls += textureInfo.second.second.size();
-
-        // Clear the list, leaving the memory allocated
-        textureInfo.second.second.resize( 0 );
-    }
-
-    if ( Engine::GAPI->GetRendererState().RendererSettings.WireframeWorld ) {
-        Engine::GAPI->GetRendererState().RasterizerState.Wireframe = false;
-    }
-
-    Engine::GAPI->GetRendererState().RendererInfo.FrameNumSectionsDrawn = numSections;
-    Engine::GAPI->GetRendererState().RasterizerState.CullMode = GothicRasterizerStateInfo::CM_CULL_FRONT;
-    Engine::GAPI->GetRendererState().RasterizerState.SetDirty();
-
     return XR_SUCCESS;
 }
 
@@ -3220,15 +3350,11 @@ void D3D11GraphicsEngine::DrawWaterSurfaces() {
     GetContext()->OMSetRenderTargets( 1, HDRBackBuffer->GetRenderTargetView().GetAddressOf(),
         DepthStencilBuffer->GetDepthStencilView().Get() );
 
-    // Bind wrapped mesh vertex buffers
-    DrawVertexBufferIndexedUINT(
-        Engine::GAPI->GetWrappedWorldMesh()->MeshVertexBuffer,
-        Engine::GAPI->GetWrappedWorldMesh()->MeshIndexBuffer, 0, 0 );
     for ( const auto& [texture, meshes] : FrameWaterSurfaces ) {
         // Draw surfaces
         for ( const auto& mesh : meshes ) {
-            DrawVertexBufferIndexedUINT( nullptr, nullptr,
-                mesh->Indices.size(), mesh->BaseIndexLocation );
+            DrawVertexBufferIndexed( mesh->MeshVertexBuffer, mesh->MeshIndexBuffer,
+                mesh->Indices.size() );
         }
     }
 
@@ -3276,8 +3402,8 @@ void D3D11GraphicsEngine::DrawWaterSurfaces() {
 
         // Draw surfaces
         for ( const auto& mesh : meshes ) {
-            DrawVertexBufferIndexedUINT( nullptr, nullptr,
-                mesh->Indices.size(), mesh->BaseIndexLocation );
+            DrawVertexBufferIndexed( mesh->MeshVertexBuffer, mesh->MeshIndexBuffer,
+                mesh->Indices.size() );
         }
     }
 
@@ -3293,11 +3419,11 @@ void D3D11GraphicsEngine::DrawWaterSurfaces() {
 }
 
 /** Draws everything around the given position */
-void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
-    FXMVECTOR position, float range, bool cullFront, bool indoor,
+void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForOmni(
+    FXMVECTOR position, float range, __m128 aabbMin, __m128 aabbMax, bool cullFront, bool indoor,
     bool noNPCs, std::list<VobInfo*>* renderedVobs,
     std::list<SkeletalVobInfo*>* renderedMobs,
-    std::map<MeshKey, WorldMeshInfo*, cmpMeshKey>* worldMeshCache ) {
+    std::map<MeshKey, MeshInfo*, cmpMeshKey>* worldMeshCache ) {
         
     // Setup renderstates
     Engine::GAPI->GetRendererState().RasterizerState.SetDefault();
@@ -3345,7 +3471,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
 
     float vobOutdoorDist =
         Engine::GAPI->GetRendererState().RendererSettings.OutdoorVobDrawRadius;
-    float vobOutdoorSmallDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius;
+    float vobOutdoorSmallDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius;
     float vobSmallSize =
         Engine::GAPI->GetRendererState().RendererSettings.SmallVobSize;
 
@@ -3363,10 +3489,6 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
     std::vector<WorldMeshSectionInfo*> drawnSections;
 
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh ) {
-        // Bind wrapped mesh vertex buffers
-        DrawVertexBufferIndexedUINT( Engine::GAPI->GetWrappedWorldMesh()->MeshVertexBuffer,
-            Engine::GAPI->GetWrappedWorldMesh()->MeshIndexBuffer, 0, 0 );
-
         ActiveVS->GetConstantBuffer()[1]->UpdateBuffer( &XMMatrixIdentity() );
         ActiveVS->GetConstantBuffer()[1]->BindToVertexShader( 1 );
 
@@ -3402,8 +3524,8 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
                 }
 
                 // Draw from wrapped mesh
-                DrawVertexBufferIndexedUINT( nullptr, nullptr,
-                    meshInfoByKey->second->Indices.size(), meshInfoByKey->second->BaseIndexLocation );
+                DrawVertexBufferIndexed( meshInfoByKey->second->MeshVertexBuffer, meshInfoByKey->second->MeshIndexBuffer,
+                    meshInfoByKey->second->Indices.size() );
             }
         } else {
             for ( auto&& itx : Engine::GAPI->GetWorldSections() ) {
@@ -3448,8 +3570,8 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
                                 }
 
                                 // Draw from wrapped mesh
-                                DrawVertexBufferIndexedUINT( nullptr, nullptr,
-                                    meshInfoByKey->second->Indices.size(), meshInfoByKey->second->BaseIndexLocation );
+                                DrawVertexBufferIndexed( meshInfoByKey->second->MeshVertexBuffer, meshInfoByKey->second->MeshIndexBuffer,
+                                    meshInfoByKey->second->Indices.size() );
                             }
                         }
                     }
@@ -3497,6 +3619,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
         std::list<VobInfo*>& rl = renderedVobs != nullptr ? *renderedVobs : rndVob;
         for ( auto const& vobInfo : rl ) {
             // Bind per-instance buffer
+            assert( vobInfo->VobConstantBuffer ); // G1 had a check for null for dynamically added vobs (that are now removed and just readded to a octree)
             vobInfo->VobConstantBuffer->BindToVertexShader( 1 );
 
             // Draw the vob
@@ -3524,8 +3647,11 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
 
     bool renderNPCs = !noNPCs;
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawMobs ) {
+        TimerMs timer( Engine::GAPI->GetTimings().RenderMainCameraMobsMs );
         // Draw visible vobs here
         std::list<SkeletalVobInfo*> rndVob;
+
+        const XMFLOAT3 camPos = Engine::GAPI->GetCameraPosition();
 
         // construct new renderedvob list or fake one
         if ( !renderedMobs || renderedMobs->empty() ) {
@@ -3573,9 +3699,18 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
         }
     }
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawSkeletalMeshes ) {
+        TimerMs timer( Engine::GAPI->GetTimings().RenderMainCameraSkeletalMeshesMs );
+
+        std::vector<const Octree*> nodesIntersecting;
+
+        g_octree->GetNodesIntersectingAABB( aabbMin, aabbMax, nodesIntersecting );
+
+        std::vector<SkeletalVobInfo*> mobsIntersectingAABB;
+        CollectMobsIntersectingAABB( nodesIntersecting, aabbMin, aabbMax, mobsIntersectingAABB );
+
         // Draw animated skeletal meshes if wanted
         if ( renderNPCs ) {
-            for ( auto const& skeletalMeshVob : Engine::GAPI->GetAnimatedSkeletalMeshVobs() ) {
+            for ( auto const& skeletalMeshVob : mobsIntersectingAABB ) {
                 if ( !skeletalMeshVob->VisualInfo ) {
                     // Seems to happen in Gothic 1
                     continue;
@@ -3609,9 +3744,10 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround(
 }
 
 /** Draws everything around the given position */
-void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround( FXMVECTOR position,
+void XM_CALLCONV D3D11GraphicsEngine::DrawWorldForSun( FXMVECTOR position,
     int sectionRange, float vobXZRange,
     bool cullFront, bool dontCull ) {
+
     // Setup renderstates
     Engine::GAPI->GetRendererState().RasterizerState.SetDefault();
     Engine::GAPI->GetRendererState().RasterizerState.CullMode =
@@ -3621,14 +3757,14 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround( FXMVECTOR position,
         Engine::GAPI->GetRendererState().RasterizerState.CullMode =
         GothicRasterizerStateInfo::CM_CULL_NONE;
 
-    Engine::GAPI->GetRendererState().RasterizerState.DepthClipEnable = true;
+    Engine::GAPI->GetRendererState().RasterizerState.DepthClipEnable = false;
     Engine::GAPI->GetRendererState().RasterizerState.SetDirty();
 
     Engine::GAPI->GetRendererState().DepthState.SetDefault();
     Engine::GAPI->GetRendererState().DepthState.DepthBufferCompareFunc = GothicDepthBufferStateInfo::ECompareFunc::CF_COMPARISON_LESS_EQUAL;
     Engine::GAPI->GetRendererState().DepthState.SetDirty();
 
-    XMMATRIX view = Engine::GAPI->GetViewMatrixXM();
+    const XMMATRIX view = Engine::GAPI->GetViewMatrixXM();
 
     Engine::GAPI->ResetWorldTransform();
     Engine::GAPI->SetViewTransformXM( view );
@@ -3674,7 +3810,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround( FXMVECTOR position,
 
     float vobOutdoorDist =
         Engine::GAPI->GetRendererState().RendererSettings.OutdoorVobDrawRadius;
-    float vobOutdoorSmallDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius;
+    float vobOutdoorSmallDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius;
     float vobSmallSize =
         Engine::GAPI->GetRendererState().RendererSettings.SmallVobSize;
 
@@ -3688,80 +3824,69 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround( FXMVECTOR position,
         Engine::GAPI->GetRendererState().BlendState.ColorWritesEnabled;
     float alphaRef = Engine::GAPI->GetRendererState().GraphicsState.FF_AlphaRef;
 
-    if ( Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh ) {
-        // Bind wrapped mesh vertex buffers
-        DrawVertexBufferIndexedUINT(
-            Engine::GAPI->GetWrappedWorldMesh()->MeshVertexBuffer,
-            Engine::GAPI->GetWrappedWorldMesh()->MeshIndexBuffer, 0, 0 );
+    TimerMs drawForSun( Engine::GAPI->GetRendererState().RendererInfo.Timing.t25 );
 
+    if ( Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh )
+    {
         ActiveVS->GetConstantBuffer()[1]->UpdateBuffer( &XMMatrixIdentity() );
         ActiveVS->GetConstantBuffer()[1]->BindToVertexShader( 1 );
 
-        for ( const auto& itx : Engine::GAPI->GetWorldSections() ) {
-            for ( const auto& ity : itx.second ) {
+        for ( const Octree* nodeVisible : CollectVisibleVobsAllocationCacheShadow.visibleNodes ) {
+            for ( const WorldMeshInfoMaterialInfo worldMesh : nodeVisible->GetWorldMeshes() ) {
+                // Check surface type
 
-                float len;
-                XMStoreFloat( &len, XMVector2Length( XMVectorSet( static_cast<float>(itx.first - s.x), static_cast<float>(ity.first - s.y), 0, 0 ) ) );
-                if ( len < sectionRange ) {
-                    const WorldMeshSectionInfo& section = ity.second;
+                if ( worldMesh.m_meshKey.Info->MaterialType != MaterialInfo::MT_None ) { // kmarecki todo: prefilter on load? check main camera
+                    continue;
+                }
 
-                    if ( Engine::GAPI->GetRendererState().RendererSettings.FastShadows ) {
-                        // Draw world mesh
-                        if ( section.FullStaticMesh )
-                            Engine::GAPI->DrawMeshInfo( nullptr, section.FullStaticMesh );
-                    } else {
-                        for ( const auto& it : section.WorldMeshes ) {
-                            // Check surface type
-                            if ( it.first.Info->MaterialType != MaterialInfo::MT_None ) {
+                // Bind texture
+                if ( worldMesh.m_meshKey.Material && worldMesh.m_meshKey.Material->GetTexture() ) {
+                    if ( worldMesh.m_meshKey.Material->GetTexture()->HasAlphaChannel() ||
+                        colorWritesEnabled ) {
+                        if ( alphaRef > 0.0f &&
+                            worldMesh.m_meshKey.Material->GetTexture()->CacheIn( 0.6f ) ==
+                            zRES_CACHED_IN ) {
+
+                            // kmarecki: the only reason why I put IsVisible 3x is so we avoid needles Bind() and other global state calls if something is not visible
+                            if ( !cullingSun->IsVisible<OcclusionCulling::CameraType::Sun>( worldMesh.m_mi->GetAABBMin(), worldMesh.m_mi->GetAABBMax() ) )
                                 continue;
-                            }
 
-                            // Bind texture
-                            if ( it.first.Material && it.first.Material->GetTexture() ) {
-                                if ( it.first.Material->GetTexture()->HasAlphaChannel() ||
-                                    colorWritesEnabled ) {
-                                    if ( alphaRef > 0.0f &&
-                                        it.first.Material->GetTexture()->CacheIn( 0.6f ) ==
-                                        zRES_CACHED_IN ) {
-                                        it.first.Material->GetTexture()->Bind( 0 );
-                                        ActivePS->Apply();
-                                    } else
-                                        continue;  // Don't render if not loaded
-                                } else {
-                                    if ( !linearDepth )  // Only unbind when not rendering linear
-                                                       // depth
-                                    {
-                                        // Unbind PS
-                                        GetContext()->PSSetShader( nullptr, nullptr, 0 );
-                                    }
-                                }
-                            }
+                            worldMesh.m_meshKey.Material->GetTexture()->Bind( 0 );
+                            ActivePS->Apply();
+                        } else {
+                            continue;  // Don't render if not loaded
+                        }
+                    } else {
+                        if ( !cullingSun->IsVisible<OcclusionCulling::CameraType::Sun>( worldMesh.m_mi->GetAABBMin(), worldMesh.m_mi->GetAABBMax() ) )
+                            continue;
 
-                            // Draw from wrapped mesh
-                            DrawVertexBufferIndexedUINT( nullptr, nullptr,
-                                it.second->Indices.size(), it.second->BaseIndexLocation );
+                        if ( !linearDepth ) { // Only unbind when not rendering linear depth
+                            GetContext()->PSSetShader( nullptr, nullptr, 0 ); // Unbind PS
                         }
                     }
+                } else {
+                    if ( !cullingSun->IsVisible<OcclusionCulling::CameraType::Sun>( worldMesh.m_mi->GetAABBMin(), worldMesh.m_mi->GetAABBMax() ) )
+                        continue;
                 }
+
+                // Draw from wrapped mesh
+                DrawVertexBufferIndexed( worldMesh.m_mi->GetVB(), worldMesh.m_mi->GetIB(),
+                    worldMesh.m_mi->Indices.size() );
+
+                
+
+                // kmarecki todo: sort by distance?
             }
         }
-    }
+    } // if ( Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh )
 
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawVOBs ) {
-        // Reset instances
-        const std::unordered_map<zCProgMeshProto*, MeshVisualInfo*>& staticMeshVisuals =
-            Engine::GAPI->GetStaticMeshVisuals();
-
-        for ( auto const& it : RenderedVobs ) {
-            if ( !it->IsIndoorVob ) {
-                //VobInstanceInfo vii;
-                //vii.world = it->WorldMatrix;
-                //static_cast<MeshVisualInfo*>(it->VisualInfo)->Instances.emplace_back( vii );
-
-                // We don't need vob world matrix because the data is already in buffer
-                static_cast<MeshVisualInfo*>(it->VisualInfo)->Instances.emplace_back();
-            }
+        {
+            TimerMs t( Engine::GAPI->GetTimings().WaitingForCollectVobsShadowMapMs );
+            g_jobSystem.WaitForCounter( counterCollectVobsShadow.get() );
         }
+
+        TimerMs timerDrawVobsShadowMap( Engine::GAPI->GetRendererState().RendererInfo.Timing.DrawVobsShadowMapMs );
 
         // Apply instancing shader
         SetActiveVertexShader( "VS_ExInstancedObj" );
@@ -3775,32 +3900,32 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround( FXMVECTOR position,
         }
 
         // Static meshes should already be in buffer from main stage rendering
-        /*size_t ByteWidth = DynamicInstancingBuffer->GetSizeInBytes();
+        DynamicInstancingBufferSun->EnsureSize( sizeof( VobInstanceInfo ) * cullingMetadataShadow.vobsNum );
         byte* data;
         UINT size;
         UINT loc = 0;
-        DynamicInstancingBuffer->Map( D3D11VertexBuffer::M_WRITE_DISCARD,
+        DynamicInstancingBufferSun->Map( D3D11VertexBuffer::M_WRITE_DISCARD,
             reinterpret_cast<void**>(&data), &size );
-        for ( auto const& staticMeshVisual : staticMeshVisuals ) {
-            if ( staticMeshVisual.second->Instances.empty() ) continue;
+        for ( auto const& baseVisual_instances : cullingMetadataShadow.vobInstances ) {
+            const std::vector<VobInstanceInfo>& instances = baseVisual_instances.second;
+            if ( instances.empty() ) continue;
 
-            if ( (loc + staticMeshVisual.second->Instances.size()) * sizeof( VobInstanceInfo ) >= ByteWidth )
-                break;  // Should never happen
-
-            staticMeshVisual.second->StartInstanceNum = loc;
-            memcpy( data + loc * sizeof( VobInstanceInfo ), &staticMeshVisual.second->Instances[0],
-                sizeof( VobInstanceInfo ) * staticMeshVisual.second->Instances.size() );
-            loc += staticMeshVisual.second->Instances.size();
+            cullingMetadataShadow.vobStartLocation[baseVisual_instances.first] = loc;
+            memcpy( data + loc * sizeof( VobInstanceInfo ), &instances[0],
+                sizeof( VobInstanceInfo ) * instances.size() );
+            loc += instances.size();
         }
-        DynamicInstancingBuffer->Unmap();*/
+        DynamicInstancingBufferSun->Unmap();
 
         // Draw all vobs the player currently sees
-        for ( auto const& staticMeshVisual : staticMeshVisuals ) {
-            if ( staticMeshVisual.second->Instances.empty() ) continue;
+        for ( auto & baseVisual_instances : cullingMetadataShadow.vobInstances ) {
+            const int numInstances = baseVisual_instances.second.size();
+            if ( numInstances == 0 ) continue;
 
             bool doReset = true;
-            for ( auto const& itt : staticMeshVisual.second->MeshesByTexture ) {
-                std::vector<MeshInfo*>& mlist = staticMeshVisual.second->MeshesByTexture[itt.first];
+            MeshVisualInfo* meshVisualInfo = static_cast<MeshVisualInfo*>(baseVisual_instances.first);
+            for ( auto const& itt : meshVisualInfo->MeshesByTexture ) {
+                std::vector<MeshInfo*>& mlist = meshVisualInfo->MeshesByTexture[itt.first];
                 if ( mlist.empty() ) continue;
 
                 for ( unsigned int i = 0; i < mlist.size(); i++ ) {
@@ -3836,35 +3961,40 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround( FXMVECTOR position,
 
                     // Draw batch
                     DrawInstanced( mi->MeshVertexBuffer, mi->MeshIndexBuffer,
-                        mi->Indices.size(), DynamicInstancingBuffer.get(),
-                        sizeof( VobInstanceInfo ), staticMeshVisual.second->Instances.size(),
-                        sizeof( ExVertexStruct ), staticMeshVisual.second->StartInstanceNum );
+                        mi->Indices.size(), DynamicInstancingBufferSun.get(),
+                        sizeof( VobInstanceInfo ), numInstances,
+                        sizeof( ExVertexStruct ), cullingMetadataShadow.vobStartLocation[baseVisual_instances.first]);
 
                     Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnVobs +=
-                        staticMeshVisual.second->Instances.size();
+                        numInstances;
                 }
             }
 
             // Reset visual
-            if ( doReset ) staticMeshVisual.second->StartNewFrame();
+            if ( doReset ) baseVisual_instances.second.clear();
         }
     }
 
+    {
+        TimerMs t( Engine::GAPI->GetTimings().WaitingForCollectMobsShadowMapMs );
+        g_jobSystem.WaitForCounter( counterCollectMobsShadow.get() );
+    }
+
+    const float mobDrawDistanceSquared = powf( Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius, 2 );
+
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawSkeletalMeshes ) {
+        // kmarecki todo: to powinno byæ w collectvobvisibles
+        TimerMs timer( Engine::GAPI->GetTimings().RenderShadowMapsSkeletalMeshesMs );
         // Draw skeletal meshes
-        for ( auto const& skeletalMeshVob : Engine::GAPI->GetSkeletalMeshVobs() ) {
+        for ( const auto& skeletalMeshVob : cullingMetadataShadow.mobs ) {
             if ( !skeletalMeshVob->VisualInfo ) continue;
 
             // Ghosts shouldn't have shadows
-            if ( oCNPC* npc = skeletalMeshVob->Vob->As<oCNPC>() ) {
+            if ( oCNPC* npc = skeletalMeshVob->Vob->As<oCNPC>() ) { // kmarecki: there is a Gothic's function call, so intentionally keeping it on main thread
                 if ( npc->HasFlag( NPC_FLAG_GHOST ) ) {
                     continue;
                 }
             }
-
-            float dist; XMStoreFloat( &dist, XMVector3Length( skeletalMeshVob->Vob->GetPositionWorldXM() - position ) );
-            if ( dist > Engine::GAPI->GetRendererState().RendererSettings.IndoorVobDrawRadius )
-                continue;  // Skip out of range
 
             Engine::GAPI->DrawSkeletalMeshVob( skeletalMeshVob, FLT_MAX );
         }
@@ -3876,22 +4006,17 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAround( FXMVECTOR position,
 
 /** Update morph mesh visual */
 void D3D11GraphicsEngine::UpdateMorphMeshVisual() {
-    const std::unordered_map<zCProgMeshProto*, MeshVisualInfo*>& staticMeshVisuals =
-        Engine::GAPI->GetStaticMeshVisuals();
-
-    for ( auto const& staticMeshVisual : staticMeshVisuals ) {
-        if ( !staticMeshVisual.second->MorphMeshVisual ) continue;
-        if ( staticMeshVisual.second->Instances.empty() ) continue;
-        WorldConverter::UpdateMorphMeshVisual( staticMeshVisual.second->MorphMeshVisual, staticMeshVisual.second );
+    for ( auto& baseVisualInfo_instances : cullingMetadataMainCamera.vobInstances ) {
+        MeshVisualInfo* meshVisualInfo = static_cast<MeshVisualInfo*>(baseVisualInfo_instances.first);
+        if ( meshVisualInfo->MorphMeshVisual )
+            WorldConverter::UpdateMorphMeshVisual( meshVisualInfo->MorphMeshVisual, meshVisualInfo );
     }
+    // kmarecki todo: shadows are not handled
 }
 
 /** Draws the static vobs instanced */
 XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
     START_TIMING();
-
-    const std::unordered_map<zCProgMeshProto*, MeshVisualInfo*>& staticMeshVisuals =
-        Engine::GAPI->GetStaticMeshVisuals();
 
     SetDefaultStates();
 
@@ -3912,8 +4037,9 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
     ActivePS->GetConstantBuffer()[2]->UpdateBuffer( &defInfo );
     ActivePS->GetConstantBuffer()[2]->BindToPixelShader( 2 );
 
-    float3 camPos = Engine::GAPI->GetCameraPosition();
-    INT2 camSection = WorldConverter::GetSectionOfPos( camPos );
+    const float3 camPosF3 = Engine::GAPI->GetCameraPosition();
+    const XMFLOAT3 camPosXMF3 = { camPosF3.x, camPosF3.y, camPosF3.z };
+    INT2 camSection = WorldConverter::GetSectionOfPos( camPosF3 );
 
     XMMATRIX view = Engine::GAPI->GetViewMatrixXM();
     Engine::GAPI->SetViewTransformXM( view );
@@ -3931,19 +4057,13 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
         Engine::GAPI->GetRendererState().RendererSettings.EnableTesselation;
 #endif
 
-    static std::vector<VobInfo*> vobs;
-    static std::vector<VobLightInfo*> lights;
-    static std::vector<SkeletalVobInfo*> mobs;
-
-    if ( Engine::GAPI->GetRendererState().RendererSettings.DrawVOBs ||
-        Engine::GAPI->GetRendererState().RendererSettings.EnableDynamicLighting ) {
-        if ( !Engine::GAPI->GetRendererState().RendererSettings.FixViewFrustum ||
-            (Engine::GAPI->GetRendererState().RendererSettings.FixViewFrustum &&
-                vobs.empty()) ) {
-            Engine::GAPI->CollectVisibleVobs( vobs, lights, mobs );
-        }
+    {
+        TimerMs timer( Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForCollectVobsMainCameraMs );
+        g_jobSystem.WaitForCounter( counterCollectVobsMainCamera.get() );
     }
+    // kmarecki todo: do it at the begining of the frame in parallel to occluder rendering, try presorting morph meshes if possible
     if ( Engine::GAPI->GetRendererState().RendererSettings.AnimateStaticVobs ) {
+        TimerMs timerUpdateMorphMeshes( Engine::GAPI->GetTimings().t20 );
         UpdateMorphMeshVisual();
     }
 
@@ -3952,222 +4072,55 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
         AlphaMeshes;
 
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawVOBs ) {
-        // Create instancebuffer for this frame
-        size_t ByteWidth = DynamicInstancingBuffer->GetSizeInBytes();
-
-        if ( ByteWidth < sizeof( VobInstanceInfo ) * vobs.size() ) {
-            if ( Engine::GAPI->GetRendererState().RendererSettings.EnableDebugLog )
-                LogInfo() << "Instancing buffer too small (" << ByteWidth
-                << "), need " << sizeof( VobInstanceInfo ) * vobs.size()
-                << " bytes. Recreating buffer.";
-
-            // Buffer too small, recreate it
-            DynamicInstancingBuffer->Init(
-                nullptr, sizeof( VobInstanceInfo ) * vobs.size(),
-                D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_DYNAMIC,
-                D3D11VertexBuffer::CA_WRITE );
-
-            SetDebugName( DynamicInstancingBuffer->GetShaderResourceView().Get(), "DynamicInstancingBuffer->ShaderResourceView" );
-            SetDebugName( DynamicInstancingBuffer->GetVertexBuffer().Get(), "DynamicInstancingBuffer->VertexBuffer" );
-        }
-
-        byte* data;
-        UINT size;
-        UINT loc = 0;
-        DynamicInstancingBuffer->Map( D3D11VertexBuffer::M_WRITE_DISCARD,
-            reinterpret_cast<void**>(&data), &size );
-        for ( auto const& staticMeshVisual : staticMeshVisuals ) {
-            staticMeshVisual.second->StartInstanceNum = loc;
-            memcpy( data + loc * sizeof( VobInstanceInfo ), &staticMeshVisual.second->Instances[0],
-                sizeof( VobInstanceInfo ) * staticMeshVisual.second->Instances.size() );
-            loc += staticMeshVisual.second->Instances.size();
-        }
-        DynamicInstancingBuffer->Unmap();
-
-        for ( unsigned int i = 0; i < vobs.size(); i++ ) {
-            vobs[i]->VisibleInRenderPass = false;  // Reset this for the next frame
-            RenderedVobs.push_back( vobs[i] );
-        }
-
-        for ( auto const& staticMeshVisual : staticMeshVisuals ) {
-            if ( staticMeshVisual.second->Instances.empty() ) continue;
-
-            if ( staticMeshVisual.second->MeshSize <
-                Engine::GAPI->GetRendererState().RendererSettings.SmallVobSize ) {
-                OutdoorSmallVobsConstantBuffer->UpdateBuffer(
-                    float4( Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius -
-                        staticMeshVisual.second->MeshSize,
-                        0, 0, 0 ).toPtr() );
-                OutdoorSmallVobsConstantBuffer->BindToPixelShader( 3 );
-            } else {
-                OutdoorVobsConstantBuffer->UpdateBuffer(
-                    float4( Engine::GAPI->GetRendererState().RendererSettings.OutdoorVobDrawRadius -
-                        staticMeshVisual.second->MeshSize,
-                        0, 0, 0 ).toPtr() );
-                OutdoorVobsConstantBuffer->BindToPixelShader( 3 );
-            }
-
-            bool doReset = true;  // Don't reset alpha-vobs here
-            for ( auto const& itt : staticMeshVisual.second->MeshesByTexture ) {
-                const std::vector<MeshInfo*>& mlist = itt.second;
-                if ( mlist.empty() ) continue;
-                {
-                    // Check for alphablending on vob mesh
-                    bool blendAdd = itt.first.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_ADD;
-                    bool blendBlend = itt.first.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_BLEND;
-                    if ( !doReset || blendAdd || blendBlend ) {
-                        MeshVisualInfo* info = staticMeshVisual.second;
-                        for ( MeshInfo* mesh : mlist ) {
-                            AlphaMeshes.emplace_back(
-                                itt.first, info, mesh, staticMeshVisual.second->Instances.size() );
-                        }
-
-                        doReset = false;
-                        continue;
-                    }
-                }
-
-                for ( unsigned int i = 0; i < mlist.size(); i++ ) {
-                    zCTexture* tx = itt.first.Material->GetAniTexture();
-                    MeshInfo* mi = mlist[i];
-
-                    if ( !tx ) {
-#ifndef BUILD_SPACER_NET
-#ifndef BUILD_SPACER
-                        continue;  // Don't render meshes without texture if not in spacer
-#else
-                        // This is most likely some spacer helper-vob
-                        WhiteTexture->BindToPixelShader( 0 );
-                        PS_Diffuse->Apply();
-
-                        /*// Apply colors for these meshes
-                        MaterialInfo::Buffer b;
-                        ZeroMemory(&b, sizeof(b));
-                        b.Color = itt->first.Material->GetColor();
-                        PS_Diffuse->GetConstantBuffer()[2]->UpdateBuffer(&b);
-                        PS_Diffuse->GetConstantBuffer()[2]->BindToPixelShader(2);*/
-#endif
-#else
-                        if ( !Engine::GAPI->GetRendererState().RendererSettings.RunInSpacerNet ) {
-                            continue;
-                        }
-                        bool showHelpers = *reinterpret_cast<int*>(GothicMemoryLocations::zCVob::s_ShowHelperVisuals) != 0;
-
-                        if ( showHelpers ) {
-                            WhiteTexture->BindToPixelShader( 0 );
-                            PS_DiffuseAlphatest->Apply();
-
-                            MaterialInfo::Buffer b = {};
-
-                            b.Color = itt.first.Material->GetColor();
-                            PS_DiffuseAlphatest->GetConstantBuffer()[2]->UpdateBuffer( &b );
-                            PS_DiffuseAlphatest->GetConstantBuffer()[2]->BindToPixelShader( 2 );
-
-                        } else {
-                            continue;
-                        }
-
-#endif
-                    } else {
-                        // Bind texture
-                        if ( tx->CacheIn( 0.6f ) == zRES_CACHED_IN ) {
-                            MyDirectDrawSurface7* surface = tx->GetSurface();
-                            ID3D11ShaderResourceView* srv[3];
-                            MaterialInfo* info = itt.first.Info;
-
-                            // Get diffuse and normalmap
-                            srv[0] = surface->GetEngineTexture()->GetShaderResourceView().Get();
-                            srv[1] = surface->GetNormalmap()
-                                ? surface->GetNormalmap()->GetShaderResourceView().Get()
-                                : nullptr;
-                            srv[2] = surface->GetFxMap()
-                                ? surface->GetFxMap()->GetShaderResourceView().Get()
-                                : nullptr;
-
-                            // Bind a default normalmap in case the scene is wet and we
-                            // currently have none
-                            if ( !srv[1] ) {
-                                // Modify the strength of that default normalmap for the
-                                // material info
-                                if ( info->buffer.NormalmapStrength /* *
-                                                          Engine::GAPI->GetSceneWetness()*/
-                                    != DEFAULT_NORMALMAP_STRENGTH ) {
-                                    info->buffer.NormalmapStrength = DEFAULT_NORMALMAP_STRENGTH;
-                                    info->UpdateConstantbuffer();
-                                }
-                                srv[1] = DistortionTexture->GetShaderResourceView().Get();
-                            }
-                            // Bind both
-                            GetContext()->PSSetShaderResources( 0, 3, srv );
-
-#if ENABLE_TESSELATION > 0
-                            // Set normal/displacement map
-                            GetContext()->DSSetShaderResources( 0, 1, &srv[1] );
-                            GetContext()->HSSetShaderResources( 0, 1, &srv[1] );
-#endif
-
-                            // Force alphatest on vobs for now
-                            BindShaderForTexture( tx, true, 0 );
-
-                            if ( !info->Constantbuffer ) info->UpdateConstantbuffer();
-
-                            info->Constantbuffer->BindToPixelShader( 2 );
-                        }
-                    }
-
-#if ENABLE_TESSELATION > 0
-                    if ( tesselationEnabled && !mi->IndicesPNAEN.empty() &&
-                        RenderingStage == DES_MAIN &&
-                        staticMeshVisual.second->TesselationInfo.buffer.VT_TesselationFactor > 0.0f ) {
-                        Setup_PNAEN( PNAEN_Instanced );
-                        staticMeshVisual.second->TesselationInfo.Constantbuffer->BindToDomainShader( 1 );
-                        staticMeshVisual.second->TesselationInfo.Constantbuffer->BindToHullShader( 1 );
-                    } else if ( ActiveHDS ) {
-                        GetContext()->IASetPrimitiveTopology(
-                            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
-                        GetContext()->DSSetShader( nullptr, nullptr, 0 );
-                        GetContext()->HSSetShader( nullptr, nullptr, 0 );
-                        ActiveHDS = nullptr;
-                        SetActiveVertexShader( "VS_ExInstancedObj" );
-                        ActiveVS->Apply();
-                    }
-
-                    if ( ActiveHDS ) {
-                        // Draw batch tesselated
-                        DrawInstanced( mi->MeshVertexBuffer, mi->MeshIndexBufferPNAEN,
-                            mi->IndicesPNAEN.size(), DynamicInstancingBuffer.get(),
-                            sizeof( VobInstanceInfo ), staticMeshVisual.second->Instances.size(),
-                            sizeof( ExVertexStruct ), staticMeshVisual.second->StartInstanceNum );
-                    } else
-#endif
-                    {
-                        // Draw batch
-                        DrawInstanced( mi->MeshVertexBuffer, mi->MeshIndexBuffer,
-                            mi->Indices.size(), DynamicInstancingBuffer.get(),
-                            sizeof( VobInstanceInfo ), staticMeshVisual.second->Instances.size(),
-                            sizeof( ExVertexStruct ), staticMeshVisual.second->StartInstanceNum );
-                    }
-                }
-            }
-
-            // Reset visual
-            if ( doReset &&
-                !Engine::GAPI->GetRendererState().RendererSettings.FixViewFrustum ) {
-                staticMeshVisual.second->StartNewFrame();
-            }
-        }
+        auto start = std::chrono::high_resolution_clock::now();
+        DrawVobsInner( cullingMetadataMainCamera.vobsNum, DynamicInstancingBufferMainCamera,
+            OutdoorSmallVobsConstantBuffer, OutdoorVobsConstantBuffer,
+            cullingMetadataMainCamera.vobInstances, cullingMetadataMainCamera.vobStartLocation,
+            AlphaMeshes );
+        auto stop = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start);
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.DrawVobsInnerMs = duration.count() * 0.000001f;
     }
 
+    {
+        TimerMs timer( Engine::GAPI->GetTimings().WaitingForCollectMobsMainCameraMs );
+        g_jobSystem.WaitForCounter( counterCollectMobsMainCamera.get() );
+    }
     // Draw mobs
     if ( Engine::GAPI->GetRendererState().RendererSettings.DrawMobs ) {
         // Mobs use zengine functions for binding textures so let's reset zengine texture state
         Engine::GAPI->ResetRenderStates();
 
-        for ( SkeletalVobInfo* mob : mobs ) {
-            Engine::GAPI->DrawSkeletalMeshVob( mob, FLT_MAX );
-            mob->VisibleInRenderPass = false;  // Reset this for the next frame
+
+        for ( SkeletalVobInfo* mob : cullingMetadataMainCamera.mobs ) {
+            if ( !mob->VisualInfo ) continue; // kmarecki: animated mobs had this check, check if it ever does somethig,
+                                              // it could be hack for animated being treaded in special way
+
+            const zTBBox3D bb = mob->Vob->GetBBox();
+            const float dist = Toolbox::ComputePointAABBDistance( camPosXMF3, bb.Min, bb.Max );
+            {
+                zCModel* model = static_cast<zCModel*>(mob->Vob->GetVisual());
+                if ( !model )
+                    continue; // Gothic fortunately sets this to 0 when it throws the model out of the cache
+
+                // This is important, because gothic only lerps between animation when this distance is set and below ~2000
+                model->SetDistanceToCamera( 0 ); // kmarecki: 0, because low framerate animation on NPCs further away sucks
+
+                // Schedule for drawing in later stage if this vob is ghost
+                if ( oCNPC* npc = mob->Vob->As<oCNPC>() ) {
+                    if ( npc->HasFlag( NPC_FLAG_GHOST ) ) { // kmarecki todo: prefilter
+                        Engine::GAPI->AddGhostForDrawing( mob, dist );
+                        continue;
+                    }
+                }
+            }
+            Engine::GAPI->DrawSkeletalMeshVob( mob, dist ); // kmarecki: only animated mobs used to pass distnce, others had FLT_MAX
+            if ( Engine::GAPI->GetRendererState().RendererSettings.ShowSkeletalVertexNormals )
+                Engine::GAPI->AddVNSkeletalVobs( mob );
         }
     }
+
+    Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesGBuffer = Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTriangles;
 
     GetContext()->IASetPrimitiveTopology( D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
     GetContext()->DSSetShader( nullptr, nullptr, 0 );
@@ -4183,17 +4136,28 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
     if ( RenderingStage == DES_MAIN ) {
         if ( Engine::GAPI->GetRendererState().RendererSettings.DrawParticleEffects ) {
             std::vector<zCVob*> decals;
-            zCCamera::GetCamera()->Activate();
-            Engine::GAPI->GetVisibleDecalList( decals );
+            {
+                TimerMs timerParticlesCulling( Engine::GAPI->GetRendererState().RendererInfo.Timing.t18 );
+                zCCamera::GetCamera()->Activate();
+                Engine::GAPI->GetVisibleDecalList( decals );
 
+            }
+
+            TimerMs timerParticlesRendering( Engine::GAPI->GetRendererState().RendererInfo.Timing.t19 );
             DrawDecalList( decals, true );
             DrawQuadMarks();
         }
 
         START_TIMING();
+        {
+            TimerMs timerLights( Engine::GAPI->GetTimings().WaitingForCollectLightsMs );
+            g_jobSystem.WaitForCounter( counterCollectLights.get() );
+        }
         // Draw lighting, since everything is drawn by now and we have the lights
         // here
-        DrawLighting( lights );
+
+        Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesAlphaBlendsAndDecals = Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTriangles - Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesGBuffer;
+        DrawLighting( cullingMetadataMainCamera.lights );
 
         STOP_TIMING( GothicRendererTiming::TT_Lighting );
     }
@@ -4263,21 +4227,220 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
 
         // Draw batch
         DrawInstanced( mi->MeshVertexBuffer, mi->MeshIndexBuffer, mi->Indices.size(),
-            DynamicInstancingBuffer.get(), sizeof( VobInstanceInfo ),
+            DynamicInstancingBufferMainCamera.get(), sizeof( VobInstanceInfo ),
             instances, sizeof( ExVertexStruct ),
-            vi->StartInstanceNum );
+            cullingMetadataMainCamera.vobStartLocation[vi]);
 
         // Reset visual
-        vi->StartNewFrame();
-    }
-
-    if ( !Engine::GAPI->GetRendererState().RendererSettings.FixViewFrustum ) {
-        lights.clear();
-        vobs.clear();
-        mobs.clear();
+        cullingMetadataMainCamera.vobInstances[vi].clear(); // kmarecki todo: not neaded, but don't have time to verify
     }
 
     return XR_SUCCESS;
+}
+
+void D3D11GraphicsEngine::DrawVobsInner( int vobsNum, const std::unique_ptr<D3D11VertexBuffer>& dynamicInstancingBuffer,
+            const std::unique_ptr<D3D11ConstantBuffer>& OutdoorSmallVobsConstantBuffer, const std::unique_ptr<D3D11ConstantBuffer>& OutdoorVobsConstantBuffer,
+            std::unordered_map< BaseVisualInfo*, std::vector<VobInstanceInfo>>& vobInstances, std::unordered_map< BaseVisualInfo*, int >& vobStartLocation,
+            std::list<std::tuple<MeshKey, MeshVisualInfo*, MeshInfo*, size_t>>& AlphaMeshes )
+{
+
+    dynamicInstancingBuffer->EnsureSize( sizeof( VobInstanceInfo ) * vobsNum );
+    byte* data;
+    UINT size;
+    UINT loc = 0;
+    auto startGlobal = std::chrono::high_resolution_clock::now();
+    dynamicInstancingBuffer->Map( D3D11VertexBuffer::M_WRITE_DISCARD,
+        reinterpret_cast<void**>(&data), &size );
+    for ( auto const& baseVisualInfo_instances : vobInstances ) {
+        const std::vector<VobInstanceInfo>& instances = baseVisualInfo_instances.second;
+
+        vobStartLocation[baseVisualInfo_instances.first] = loc;
+        //staticMeshVisual.second->StartInstanceNum = loc;
+        memcpy( data + loc * sizeof( VobInstanceInfo ), &instances[0],
+            sizeof( VobInstanceInfo ) * instances.size() );
+        loc += instances.size();
+    }
+    dynamicInstancingBuffer->Unmap();
+
+    auto stopGlobal = std::chrono::high_resolution_clock::now();
+    auto durationGlobal = std::chrono::duration_cast<std::chrono::nanoseconds>(stopGlobal - startGlobal);
+    Engine::GAPI->GetRendererState().RendererInfo.Timing.MapUnmapGlobalMs += durationGlobal.count() * 0.000001f;
+
+    for ( auto& baseVisualInfo_instances : vobInstances ) {
+        const int numInstances = baseVisualInfo_instances.second.size();
+
+        if ( numInstances == 0 ) {
+            abort();
+        }
+
+        auto startLocal = std::chrono::high_resolution_clock::now();
+        if ( baseVisualInfo_instances.first->MeshSize <
+            Engine::GAPI->GetRendererState().RendererSettings.SmallVobSize ) {
+            OutdoorSmallVobsConstantBuffer->UpdateBuffer(
+                float4( Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius -
+                    baseVisualInfo_instances.first->MeshSize,
+                    0, 0, 0 ).toPtr() );
+            OutdoorSmallVobsConstantBuffer->BindToPixelShader( 3 );
+        } else {
+            OutdoorVobsConstantBuffer->UpdateBuffer(
+                float4( Engine::GAPI->GetRendererState().RendererSettings.OutdoorVobDrawRadius -
+                    baseVisualInfo_instances.first->MeshSize,
+                    0, 0, 0 ).toPtr() );
+            OutdoorVobsConstantBuffer->BindToPixelShader( 3 );
+        }
+        auto stopLocal = std::chrono::high_resolution_clock::now();
+        auto durationLocal = std::chrono::duration_cast<std::chrono::nanoseconds>(stopLocal - startLocal);
+        Engine::GAPI->GetRendererState().RendererInfo.Timing.MapUnmapMs += durationLocal.count() * 0.000001f;
+
+        bool doReset = true;  // Don't reset alpha-vobs here
+        MeshVisualInfo* meshVisualInfo = static_cast<MeshVisualInfo*>(baseVisualInfo_instances.first);
+        for ( auto const& itt : meshVisualInfo->MeshesByTexture ) {
+            const std::vector<MeshInfo*>& mlist = itt.second;
+            if ( mlist.empty() ) continue;
+            {
+                // Check for alphablending on vob mesh
+                bool blendAdd = itt.first.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_ADD;
+                bool blendBlend = itt.first.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_BLEND;
+                if ( !doReset || blendAdd || blendBlend ) {
+                    for ( MeshInfo* mesh : mlist ) {
+                        AlphaMeshes.emplace_back(
+                            itt.first, meshVisualInfo, mesh, numInstances );
+                    }
+
+                    doReset = false;
+                    continue;
+                }
+            }
+
+            for ( unsigned int i = 0; i < mlist.size(); i++ ) {
+                zCTexture* tx = itt.first.Material->GetAniTexture();
+                MeshInfo* mi = mlist[i];
+
+                if ( !tx ) {
+#ifndef BUILD_SPACER_NET
+#ifndef BUILD_SPACER
+                    continue;  // Don't render meshes without texture if not in spacer
+#else
+                    // This is most likely some spacer helper-vob
+                    WhiteTexture->BindToPixelShader( 0 );
+                    PS_Diffuse->Apply();
+
+                    /*// Apply colors for these meshes
+                    MaterialInfo::Buffer b;
+                    ZeroMemory(&b, sizeof(b));
+                    b.Color = itt->first.Material->GetColor();
+                    PS_Diffuse->GetConstantBuffer()[2]->UpdateBuffer(&b);
+                    PS_Diffuse->GetConstantBuffer()[2]->BindToPixelShader(2);*/
+#endif
+#else
+                    if ( !Engine::GAPI->GetRendererState().RendererSettings.RunInSpacerNet ) {
+                        continue;
+                    }
+                    bool showHelpers = *reinterpret_cast<int*>(GothicMemoryLocations::zCVob::s_ShowHelperVisuals) != 0;
+
+                    if ( showHelpers ) {
+                        WhiteTexture->BindToPixelShader( 0 );
+                        PS_DiffuseAlphatest->Apply();
+
+                        MaterialInfo::Buffer b = {};
+
+                        b.Color = itt.first.Material->GetColor();
+                        PS_DiffuseAlphatest->GetConstantBuffer()[2]->UpdateBuffer( &b );
+                        PS_DiffuseAlphatest->GetConstantBuffer()[2]->BindToPixelShader( 2 );
+
+                    } else {
+                        continue;
+                    }
+
+#endif
+                } else {
+                    // Bind texture
+                    if ( tx->CacheIn( 0.6f ) == zRES_CACHED_IN ) {
+                        MyDirectDrawSurface7* surface = tx->GetSurface();
+                        ID3D11ShaderResourceView* srv[3];
+                        MaterialInfo* info = itt.first.Info;
+
+                        // Get diffuse and normalmap
+                        srv[0] = surface->GetEngineTexture()->GetShaderResourceView().Get();
+                        srv[1] = surface->GetNormalmap()
+                            ? surface->GetNormalmap()->GetShaderResourceView().Get()
+                            : nullptr;
+                        srv[2] = surface->GetFxMap()
+                            ? surface->GetFxMap()->GetShaderResourceView().Get()
+                            : nullptr;
+
+                        // Bind a default normalmap in case the scene is wet and we
+                        // currently have none
+                        if ( !srv[1] ) {
+                            // Modify the strength of that default normalmap for the
+                            // material info
+                            if ( info->buffer.NormalmapStrength /* *
+                                                        Engine::GAPI->GetSceneWetness()*/
+                                != DEFAULT_NORMALMAP_STRENGTH ) {
+                                info->buffer.NormalmapStrength = DEFAULT_NORMALMAP_STRENGTH;
+                                info->UpdateConstantbuffer();
+                            }
+                            srv[1] = DistortionTexture->GetShaderResourceView().Get();
+                        }
+                        // Bind both
+                        GetContext()->PSSetShaderResources( 0, 3, srv );
+
+#if ENABLE_TESSELATION > 0
+                        // Set normal/displacement map
+                        GetContext()->DSSetShaderResources( 0, 1, &srv[1] );
+                        GetContext()->HSSetShaderResources( 0, 1, &srv[1] );
+#endif
+
+                        // Force alphatest on vobs for now
+                        BindShaderForTexture( tx, true, 0 );
+
+                        if ( !info->Constantbuffer ) info->UpdateConstantbuffer();
+
+                        info->Constantbuffer->BindToPixelShader( 2 );
+                    }
+                }
+
+#if ENABLE_TESSELATION > 0
+                if ( tesselationEnabled && !mi->IndicesPNAEN.empty() &&
+                    RenderingStage == DES_MAIN &&
+                    staticMeshVisual.second->TesselationInfo.buffer.VT_TesselationFactor > 0.0f ) {
+                    Setup_PNAEN( PNAEN_Instanced );
+                    staticMeshVisual.second->TesselationInfo.Constantbuffer->BindToDomainShader( 1 );
+                    staticMeshVisual.second->TesselationInfo.Constantbuffer->BindToHullShader( 1 );
+                } else if ( ActiveHDS ) {
+                    GetContext()->IASetPrimitiveTopology(
+                        D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
+                    GetContext()->DSSetShader( nullptr, nullptr, 0 );
+                    GetContext()->HSSetShader( nullptr, nullptr, 0 );
+                    ActiveHDS = nullptr;
+                    SetActiveVertexShader( "VS_ExInstancedObj" );
+                    ActiveVS->Apply();
+                }
+
+                if ( ActiveHDS ) {
+                    // Draw batch tesselated
+                    DrawInstanced( mi->MeshVertexBuffer, mi->MeshIndexBufferPNAEN,
+                        mi->IndicesPNAEN.size(), dynamicInstancingBuffer.get(),
+                        sizeof( VobInstanceInfo ), numInstances,
+                        sizeof( ExVertexStruct ), vobStartLocation[staticMeshVisual.second] );
+                } else
+#endif
+                {
+                    // Draw batch
+                    DrawInstanced( mi->MeshVertexBuffer, mi->MeshIndexBuffer,
+                        mi->Indices.size(), dynamicInstancingBuffer.get(),
+                        sizeof( VobInstanceInfo ), numInstances,
+                        sizeof( ExVertexStruct ), vobStartLocation[baseVisualInfo_instances.first] );
+                }
+            }
+        }
+
+        // Reset visual
+        if ( doReset &&
+            !Engine::GAPI->GetRendererState().RendererSettings.FixViewFrustum ) {
+            baseVisualInfo_instances.second.clear();
+        }
+    }
 }
 
 /** Draws the static VOBs */
@@ -4451,7 +4614,7 @@ XRESULT D3D11GraphicsEngine::DrawSky() {
         #endif
         Engine::GAPI->SetFarPlane(
             Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius *
-            WORLD_SECTION_SIZE );
+            WORLD_2D_SECTION_SIZE );
         return XR_SUCCESS;
     }
     // Create a rotaion only view-matrix
@@ -4534,7 +4697,7 @@ XRESULT D3D11GraphicsEngine::DrawSky() {
         reinterpret_cast<void( __fastcall* )( zCSkyController_Outdoor* )>( 0x632140 )( Engine::GAPI->GetLoadedWorldInfo()->MainWorld->GetSkyControllerOutdoor() );
         Engine::GAPI->SetFarPlane(
             Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius *
-            WORLD_SECTION_SIZE );
+            WORLD_2D_SECTION_SIZE );
     }
     #endif
 
@@ -4629,6 +4792,7 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
                             light ) == FrameShadowUpdateLights.end() ) {
                             // Always render the closest light to the playervob, so the player
                             // doesn't flicker when moving
+                            // kmarecki todo
                             float d;
                             XMStoreFloat( &d, XMVector3LengthSq( light->Vob->GetPositionWorldXM() - vPlayerPosition ) );
 
@@ -4685,61 +4849,30 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
         }
     }
 
-    // Get shadow direction, but don't update every frame, to get around flickering
-    XMVECTOR dir =
-        XMLoadFloat3( Engine::GAPI->GetSky()->GetAtmosphereCB().AC_LightPos.toXMFLOAT3() );
+    Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesLocalLights = Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTriangles - Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesGBuffer - Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesAlphaBlendsAndDecals;
 
-    // Update dir
-    if ( Engine::GAPI->GetRendererState().RendererSettings.SmoothShadowCameraUpdate ) {
-        XMVECTOR scale = XMVectorReplicate( 500.f );
-        dir = XMVectorDivide( _mm_cvtepi32_ps( _mm_cvtps_epi32( XMVectorMultiply( dir, scale ) ) ), scale );
+
+    {
+        TimerMs timer( Engine::GAPI->GetTimings().WaitingForShadowMapsMs );
+        g_jobSystem.WaitForCounter( counterRenderShadow.get() );
     }
 
-    static XMVECTOR oldP = XMVectorZero();
-    XMVECTOR WorldShadowCP;
-    // Update position
-    // Try to update only if the camera went 200 units away from the last position
-    float len;
-    XMStoreFloat( &len, XMVector3Length( oldP - XMLoadFloat3( &cameraPosition ) ) );
-    if ( (len < 64 &&
-        // And is on even space
-        (cameraPosition.x - static_cast<int>(cameraPosition.x)) < 0.1f &&
-        // but don't let it go too far
-        (cameraPosition.y - static_cast<int>(cameraPosition.y)) < 0.1f) || len < 200.0f ) {
-        WorldShadowCP = oldP;
-    } else {
-        oldP = XMLoadFloat3( &cameraPosition );
-        WorldShadowCP = oldP;
-    }
-
-    // Set the camera height to the highest point in this section
-    FXMVECTOR p = WorldShadowCP + dir * 10000.0f;
-
-    FXMVECTOR lookAt = WorldShadowCP;
-
-    // Create shadowmap view-matrix
-    static const XMVECTORF32 c_XM_Up = { { { 0, 1, 0, 0 } } };
-    XMMATRIX crViewRepl = XMMatrixTranspose( XMMatrixLookAtLH( p, lookAt, c_XM_Up ) );
-
-    XMMATRIX crProjRepl =
-        XMMatrixTranspose( XMMatrixOrthographicLH(
-            WorldShadowmap1->GetSizeX() * Engine::GAPI->GetRendererState().RendererSettings.WorldShadowRangeScale,
-            WorldShadowmap1->GetSizeX() * Engine::GAPI->GetRendererState().RendererSettings.WorldShadowRangeScale,
-            1.f,
-            20000.f ) );
-
-    XMStoreFloat4x4( &cr.ViewReplacement, crViewRepl );
-    XMStoreFloat4x4( &cr.ProjectionReplacement, crProjRepl );
-    XMStoreFloat3( &cr.PositionReplacement, p );
-    XMStoreFloat3( &cr.LookAtReplacement, lookAt );
+    // read data calculated at the begining of the frame and plug it into stateless machine as it used to be
+    // I may rewrite it later
+    XMStoreFloat4x4( &cr.ViewReplacement, this->viewMatrixShadow );
+    XMStoreFloat4x4( &cr.ProjectionReplacement, this->projectionMatrixShadowRendering );
+    XMStoreFloat3( &cr.PositionReplacement, this->cameraPosShadow );
+    XMStoreFloat3( &cr.LookAtReplacement, this->lookAtShadow );
 
     // Replace gothics camera
     Engine::GAPI->SetCameraReplacementPtr( &cr );
 
-    // Indoor worlds don't need shadowmaps for the world
+    // Indoor worlds don't need shadowmaps for the world 
     static zTBspMode lastBspMode = zBSP_MODE_OUTDOOR;
     if ( Engine::GAPI->GetLoadedWorldInfo()->BspTree->GetBspTreeMode() == zBSP_MODE_OUTDOOR ) {
-        RenderShadowmaps( WorldShadowCP, nullptr, true );
+        TimerMs timer( Engine::GAPI->GetTimings().RenderShadowMapsMs );
+        RenderShadowmaps( this->lookAtShadow, nullptr, true ); // kmarecki todo: campos obsolete, used to be taken to gather sections around
+        Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesSun = Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTriangles -Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesGBuffer - Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesAlphaBlendsAndDecals - Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesLocalLights;
         lastBspMode = zBSP_MODE_OUTDOOR;
     } else if ( Engine::GAPI->GetRendererState().RendererSettings.EnableShadows ) {
         // We need to clear shadowmap to avoid some glitches in indoor locations
@@ -4774,7 +4907,7 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
 
     Engine::GAPI->SetFarPlane(
         Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius *
-        WORLD_SECTION_SIZE );
+        WORLD_2D_SECTION_SIZE );
 
     Engine::GAPI->GetRendererState().BlendState.SetAdditiveBlending();
     if ( Engine::GAPI->GetRendererState().RendererSettings.LimitLightIntesity ) {
@@ -4793,7 +4926,7 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
 
     // Copy this, so we can access depth in the pixelshader and still use the buffer for culling
     CopyDepthStencil();
-
+    
     // Set the main rendertarget
     GetContext()->OMSetRenderTargets( 1, HDRBackBuffer->GetRenderTargetView().GetAddressOf(), DepthStencilBuffer->GetDepthStencilView().Get() );
 
@@ -4815,9 +4948,6 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
     for ( auto const& light : lights ) {
         zCVobLight* vob = light->Vob;
 
-        // Reset state from CollectVisibleVobs
-        light->VisibleInRenderPass = false;
-
         if ( !vob->IsEnabled() ) continue;
 
         // Set right shader
@@ -4838,6 +4968,9 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
         // Animate the light
         vob->DoAnimation();
 
+        if ( vob->GetLightColor() == 0 ) {
+            continue;
+        }
         plcb.PL_Color = float4( vob->GetLightColor() );
         plcb.PL_Range = vob->GetLightRange();
         plcb.Pl_PositionWorld = vob->GetPositionWorld();
@@ -4917,7 +5050,7 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
 
         Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnLights++;
     }
-
+    
     Engine::GAPI->GetRendererState().BlendState.BlendOp = GothicBlendStateInfo::BO_BLEND_OP_ADD;
     Engine::GAPI->GetRendererState().BlendState.SetDirty();
 
@@ -5028,12 +5161,12 @@ XRESULT D3D11GraphicsEngine::DrawLighting( std::vector<VobLightInfo*>& lights ) 
 
 /** Renders the shadowmaps for a pointlight */
 void XM_CALLCONV D3D11GraphicsEngine::RenderShadowCube(
-    FXMVECTOR position, float range,
+    FXMVECTOR position, float range, __m128 aabbMin, __m128 aabbMax,
     const RenderToDepthStencilBuffer& targetCube, Microsoft::WRL::ComPtr<ID3D11DepthStencilView> face,
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> debugRTV, bool cullFront, bool indoor, bool noNPCs,
     std::list<VobInfo*>* renderedVobs,
     std::list<SkeletalVobInfo*>* renderedMobs,
-    std::map<MeshKey, WorldMeshInfo*, cmpMeshKey>* worldMeshCache ) {
+    std::map<MeshKey, MeshInfo*, cmpMeshKey>* worldMeshCache ) {
     D3D11_VIEWPORT oldVP;
     UINT n = 1;
     GetContext()->RSGetViewports( &n, &oldVP );
@@ -5082,7 +5215,7 @@ void XM_CALLCONV D3D11GraphicsEngine::RenderShadowCube(
     GetContext()->ClearDepthStencilView( face.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0 );
 
     // Draw the world mesh without textures
-    DrawWorldAround( position, range, cullFront, indoor, noNPCs, renderedVobs,
+    DrawWorldAroundForOmni( position, range, aabbMin, aabbMax, cullFront, indoor, noNPCs, renderedVobs,
         renderedMobs, worldMeshCache );
 
     // Restore state
@@ -5093,7 +5226,7 @@ void XM_CALLCONV D3D11GraphicsEngine::RenderShadowCube(
 
     Engine::GAPI->SetFarPlane(
         Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius *
-        WORLD_SECTION_SIZE );
+        WORLD_2D_SECTION_SIZE );
 
     SetRenderingStage( DES_MAIN );
 }
@@ -5152,7 +5285,7 @@ void XM_CALLCONV D3D11GraphicsEngine::RenderShadowmaps( FXMVECTOR cameraPosition
         GetContext()->ClearDepthStencilView( dsvOverwrite.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0 );
 
         // Draw the world mesh without textures
-        DrawWorldAround( cameraPosition, 2, 10000.0f, cullFront, dontCull );
+        DrawWorldForSun( cameraPosition, 2, 10000.0f, cullFront, dontCull ); 
     } else {
         if ( Engine::GAPI->GetSky()->GetAtmoshpereSettings().LightDirection.y <= 0 ) {
             GetContext()->ClearDepthStencilView( dsvOverwrite.Get(), D3D11_CLEAR_DEPTH, 0.0f,
@@ -5170,7 +5303,7 @@ void XM_CALLCONV D3D11GraphicsEngine::RenderShadowmaps( FXMVECTOR cameraPosition
 
     Engine::GAPI->SetFarPlane(
         Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius *
-        WORLD_SECTION_SIZE );
+        WORLD_2D_SECTION_SIZE );
 }
 
 /** Draws a fullscreenquad, copying the given texture to the viewport */
@@ -6207,6 +6340,7 @@ void D3D11GraphicsEngine::DrawFrameParticles(
 XRESULT D3D11GraphicsEngine::OnVobRemovedFromWorld( zCVob* vob ) {
     if ( UIView ) UIView->GetEditorPanel()->OnVobRemovedFromWorld( vob );
 
+    
     // Take out of shadowupdate queue
     for ( auto&& it = FrameShadowUpdateLights.begin(); it != FrameShadowUpdateLights.end(); ++it ) {
         if ( (*it)->Vob == vob ) {
@@ -6218,41 +6352,6 @@ XRESULT D3D11GraphicsEngine::OnVobRemovedFromWorld( zCVob* vob ) {
     DebugPointlight = nullptr;
 
     return XR_SUCCESS;
-}
-
-/** Updates the occlusion for the bsp-tree */
-void D3D11GraphicsEngine::UpdateOcclusion() {
-    if ( !Engine::GAPI->GetRendererState().RendererSettings.EnableOcclusionCulling )
-        return;
-
-    // Set up states
-    Engine::GAPI->GetRendererState().RasterizerState.SetDefault();
-    Engine::GAPI->GetRendererState().RasterizerState.CullMode = GothicRasterizerStateInfo::CM_CULL_NONE;
-    Engine::GAPI->GetRendererState().RasterizerState.SetDirty();
-
-    Engine::GAPI->GetRendererState().BlendState.SetDefault();
-    Engine::GAPI->GetRendererState().BlendState.ColorWritesEnabled =
-        false;  // Rasterization is faster without writes
-    Engine::GAPI->GetRendererState().BlendState.SetDirty();
-
-    Engine::GAPI->GetRendererState().DepthState.SetDefault();
-    Engine::GAPI->GetRendererState().DepthState.DepthWriteEnabled =
-        false;  // Don't write the bsp-nodes to the depth buffer, also quicker
-    Engine::GAPI->GetRendererState().DepthState.SetDirty();
-
-    UpdateRenderStates();
-
-    // Set up occlusion pass
-    Occlusion->AdvanceFrameCounter();
-    Occlusion->BeginOcclusionPass();
-
-    // Do occlusiontests for the BSP-Tree
-    Occlusion->DoOcclusionForBSP( Engine::GAPI->GetNewRootNode() );
-    
-    Occlusion->EndOcclusionPass();
-
-    // Setup default renderstates
-    SetDefaultStates();
 }
 
 /** Saves a screenshot */

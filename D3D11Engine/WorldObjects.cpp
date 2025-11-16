@@ -7,60 +7,31 @@
 #include "zCMaterial.h"
 #include "zCTexture.h"
 
-const int WORLDMESHINFO_VERSION = 5;
 const int VISUALINFO_VERSION = 5;
 
-#if ENABLE_TESSELATION > 0
-/** Saves the info for this visual */
-void WorldMeshInfo::SaveWorldMeshInfo( const std::string& name ) {
-    FILE* f = fopen( ("system\\GD3D11\\meshes\\infos\\" + name + ".wi").c_str(), "wb" );
+// data for Chronicles of Myrtana 1.11, with alpha blends and alpha clipps already filtered out
+// 942082 triangles
+// 1307 triangles with area equal to 0
+// areas for given percentile:
+// 10: 263
+// 20: 797
+// 30: 1762
+// 40: 3363
+// 50: 5957
+// 60: 11515
+// 70: 22304
+// 80: 40906
+// 90: 80646
+// you can check those numbers in void CreateOctree
 
-    if ( !f ) {
-        LogError() << "Failed to open file '" << ("system\\GD3D11\\meshes\\infos\\" + name + ".wi") << "' for writing! Make sure the game runs in Admin mode "
-            "to get the rights to write to that directory!";
+const float WorldMeshBatch::LOD_SIZE[] = {
+    /*WorldMeshBatch::LoD::MainCameraLoD0*/  1'800, // walls are rather without holes;
+    /*WorldMeshBatch::LoD::MainCameraLoD1*/  6'000, // some holles
+    /*WorldMeshBatch::LoD::MainCameraLoD2*/  22'000, // big triangles from houses are left, a bit of holes in terrain
+                                                     // kmarecki todo: holes in Archolos' City walls
+     /*WorldMeshBatch::LoD::ShadowMapLoD0*/  22'000
+};
 
-        return;
-    }
-    char WriteBuffer[sizeof( int ) + sizeof( TesselationSettings )] = {};
-
-    // Write the version first
-    memcpy( WriteBuffer, &WORLDMESHINFO_VERSION, sizeof( int ) );
-
-    // Then the TesselationInfo
-    memcpy( WriteBuffer + sizeof( int ), &TesselationSettings.buffer, sizeof( TesselationSettings.buffer ) );
-
-    fwrite( WriteBuffer, 1, sizeof( WriteBuffer ), f );
-    Toolbox::SaveStringToFILE( f, TesselationSettings.TesselationShader );
-
-    fclose( f );
-}
-
-/** Loads the info for this visual */
-void WorldMeshInfo::LoadWorldMeshInfo( const std::string& name ) {
-    FILE* f = fopen( ("system\\GD3D11\\meshes\\infos\\" + name + ".wi").c_str(), "rb" );
-
-    if ( !f ) {
-        // Silently fail here, since it is totally valid for a visual to not have an info-file
-        return;
-    }
-
-    char ReadBuffer[sizeof( int ) + sizeof( TesselationSettings )];
-    fread( ReadBuffer, 1, sizeof( ReadBuffer ), f );
-
-    // Read the TesselationInfo
-    memcpy( &TesselationSettings.buffer, ReadBuffer + sizeof( int ), sizeof( TesselationSettings.buffer ) );
-    TesselationSettings.TesselationShader = Toolbox::LoadStringFromFILE( f );
-
-    TesselationSettings.UpdateConstantbuffer();
-
-    // Create actual PNAEN-Info if needed
-    if ( TesselationSettings.buffer.VT_TesselationFactor > 0.0f ) {
-        WorldConverter::CreatePNAENInfoFor( this, TesselationSettings.buffer.VT_DisplacementStrength > 0.0f );
-    }
-
-    fclose( f );
-}
-#endif
 
 /** Updates the vobs constantbuffer */
 void VobInfo::UpdateVobConstantBuffer() {
@@ -210,6 +181,45 @@ SectionInstanceCache::~SectionInstanceCache() {
     }
 }
 
+MeshInfo::MeshInfo( const std::vector<ExVertexStruct>& unindexedTriangleList ) : MeshInfo()
+{
+    WorldConverter::IndexVertices( unindexedTriangleList.data(), unindexedTriangleList.size(), Vertices, Indices);
+
+    aabbMin = _mm_set_ps1( FLT_MAX );
+    aabbMax = _mm_set_ps1( -FLT_MAX );
+    for ( const ExVertexStruct& vtx : Vertices ) {
+        const __m128 pos = _mm_set_ps( 1, vtx.Position.z, vtx.Position.y, vtx.Position.x );
+        aabbMin = _mm_min_ps( aabbMin, pos );
+        aabbMax = _mm_max_ps( aabbMax, pos );
+    }
+
+    // Create the buffers
+    Engine::GraphicsEngine->CreateVertexBuffer( &MeshVertexBuffer );
+    Engine::GraphicsEngine->CreateVertexBuffer( &MeshIndexBuffer );
+
+    // Generate normals
+    WorldConverter::GenerateVertexNormals( Vertices, Indices );
+
+    // Optimize faces
+    MeshVertexBuffer->OptimizeFaces( Indices.data(),
+        reinterpret_cast<byte*>(Vertices.data()),
+        Indices.size(),
+        Vertices.size(),
+        sizeof( ExVertexStruct ) );
+
+    // Then optimize vertices
+    MeshVertexBuffer->OptimizeVertices( Indices.data(),
+        reinterpret_cast<byte*>(Vertices.data()),
+        Indices.size(),
+        Vertices.size(),
+        sizeof( ExVertexStruct ) );
+
+    // Init and fill them
+    NumIndicies = Indices.size();
+    MeshVertexBuffer->Init( Vertices.data(), Vertices.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
+    MeshIndexBuffer-> Init( Indices.data(),  Indices.size()  * sizeof( VERTEX_INDEX ),   D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
+}
+
 MeshInfo::~MeshInfo() {
     //Engine::GAPI->GetRendererState().RendererInfo.VOBVerticesDataSize -= Indices.size() * sizeof(VERTEX_INDEX);
     //Engine::GAPI->GetRendererState().RendererInfo.VOBVerticesDataSize -= Vertices.size() * sizeof(ExVertexStruct);
@@ -300,4 +310,69 @@ XRESULT MeshInfo::Create( ExVertexStruct* vertices, unsigned int numVertices, VE
     Engine::GAPI->GetRendererState().RendererInfo.VOBVerticesDataSize += numIndices * sizeof( VERTEX_INDEX );
 
     return XR_SUCCESS;
+}
+
+WorldMeshBatch::WorldMeshBatch(std::array<std::vector<unsigned int>, LoD::COUNT> indicies, std::array<std::vector<float4>, LoD::COUNT> verticies, std::array<__m128, LoD::COUNT> aabbMin, std::array<__m128, LoD::COUNT> aabbMax)
+    : indicies(indicies), verticies(verticies), aabbMin(aabbMin), aabbMax(aabbMax)
+{
+    [[maybe_unused]] bool d = false;
+    for (int i = 0; i < WorldMeshBatch::LoD::COUNT; i++) {
+        if (indicies[i].size() % 3 != 0) {
+            __debugbreak();
+            std::abort();
+        }
+    }
+}
+
+WorldMeshBatch::WorldMeshBatch( const std::vector<float3>& notIndexedVertexBuffer )
+{
+    assert( (notIndexedVertexBuffer.size() % 3) == 0 );
+
+    for ( int lod = 0; lod < LoD::COUNT; lod++ ) {
+        std::vector<float4> notIndexedVertexBufferFiltered;
+        for ( unsigned i = 0; i < notIndexedVertexBuffer.size(); i += 3 ) {
+            const float3 p0 = notIndexedVertexBuffer[i + 0];
+            const float3 p1 = notIndexedVertexBuffer[i + 1];
+            const float3 p2 = notIndexedVertexBuffer[i + 2];
+
+            if ( Toolbox::CalculateTriangleArea( p0, p1, p2 ) >= WorldMeshBatch::LOD_SIZE[lod] ) {
+                notIndexedVertexBufferFiltered.push_back( p0 );
+                notIndexedVertexBufferFiltered.push_back( p1 );
+                notIndexedVertexBufferFiltered.push_back( p2 );
+            }
+        }
+
+        WorldConverter::IndexVertices( notIndexedVertexBufferFiltered.data(), notIndexedVertexBufferFiltered.size(), verticies[lod], indicies[lod] );
+        aabbMin[lod] = _mm_set_ps1( FLT_MAX );
+        aabbMax[lod] = _mm_set_ps1( -FLT_MAX );
+        for ( const float4& f4 : verticies[lod] ) {
+            const __m128 pos = _mm_set_ps( f4.w, f4.z, f4.y, f4.x );
+            aabbMin[lod] = _mm_min_ps( aabbMin[lod], pos );
+            aabbMax[lod] = _mm_max_ps( aabbMax[lod], pos );
+        }
+    }
+
+
+}
+
+WorldMeshInfoMaterialInfoCompact::WorldMeshInfoMaterialInfoCompact( const std::vector<ExVertexStruct>& uninexedVertexBuffer )
+{
+    assert( uninexedVertexBuffer.size() );
+    assert( uninexedVertexBuffer.size() % 3 == 0 );
+
+    std::vector<VERTEX_INDEX> indexBuffer;
+    std::vector<ExVertexStruct> indexedVertexBuffer;
+    WorldConverter::IndexVertices( uninexedVertexBuffer.data(), uninexedVertexBuffer.size(), indexedVertexBuffer, indexBuffer );
+
+    aabbMin = _mm_set_ps1( FLT_MAX );
+    aabbMax = _mm_set_ps1( -FLT_MAX );
+    for ( const ExVertexStruct& vtx : indexedVertexBuffer ) {
+        const __m128 pos = _mm_set_ps( 1, vtx.Position.z, vtx.Position.y, vtx.Position.x );
+        aabbMin = _mm_min_ps( aabbMin, pos );
+        aabbMax = _mm_max_ps( aabbMax, pos );
+    }
+
+    vb.Init( indexedVertexBuffer.data(), indexedVertexBuffer.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
+    ib.Init( indexBuffer.data(),         indexBuffer        .size() * sizeof( VERTEX_INDEX ),   D3D11VertexBuffer::B_INDEXBUFFER,  D3D11VertexBuffer::U_IMMUTABLE );
+
 }

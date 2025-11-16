@@ -114,6 +114,7 @@ XRESULT BaseAntTweakBar::Init() {
     TwType hdrToneMapType = TwDefineEnum( "HDR_TONEMAP", hdrToneMapValues, 6 );
     TwAddVarRW( Bar_General, "HDR ToneMap", hdrToneMapType, &Engine::GAPI->GetRendererState().RendererSettings.HDRToneMap, nullptr );
 
+    TwAddVarRW( Bar_General, "VisualizeOcclusionBuffersAndShadowMap", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.VisualizeOcclusionBuffersAndShadowMap, nullptr );
     TwAddVarRW( Bar_General, "SMAA", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.EnableSMAA, nullptr );
     TwAddVarRW( Bar_General, "Sharpen", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererSettings.SharpenFactor, nullptr );
     TwDefine( " General/Sharpen  step=0.01 min=0" );
@@ -125,7 +126,7 @@ XRESULT BaseAntTweakBar::Init() {
 
     //TwAddVarRW(Bar_General, "FastShadows", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.FastShadows, nullptr);	
     TwAddVarRW( Bar_General, "DrawShadowGeometry", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.DrawShadowGeometry, nullptr );
-    TwAddVarRW( Bar_General, "DoZPrepass", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.DoZPrepass, nullptr );
+    //TwAddVarRW( Bar_General, "DoZPrepass", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.DoZPrepass, nullptr ); // I have some artifacts with alpha clips, I don't have a time to debug right now, it was supposed to be turned off anyway
 
     TwAddVarRW( Bar_General, "VSync", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.EnableVSync, nullptr );
     TwAddVarRW( Bar_General, "OcclusionCulling", TW_TYPE_BOOLCPP, &Engine::GAPI->GetRendererState().RendererSettings.EnableOcclusionCulling, nullptr );
@@ -181,7 +182,7 @@ XRESULT BaseAntTweakBar::Init() {
     TwAddVarRW( Bar_General, "IndoorVobDrawRadius", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererSettings.IndoorVobDrawRadius, nullptr );
     TwDefine( " General/IndoorVobDrawRadius  help='Draw distance for the static indoor vobs' " );
 
-    TwAddVarRW( Bar_General, "OutdoorSmallVobRadius", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius, nullptr );
+    TwAddVarRW( Bar_General, "OutdoorSmallVobRadius", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius, nullptr );
 
     TwAddVarRW( Bar_General, "VisualFXDrawRadius", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererSettings.VisualFXDrawRadius, nullptr );
 
@@ -263,6 +264,10 @@ XRESULT BaseAntTweakBar::Init() {
     TwAddVarRO( Bar_Info, "StateChanges", TW_TYPE_UINT32, &Engine::GAPI->GetRendererState().RendererInfo.StateChanges, nullptr );
     TwAddVarRO( Bar_Info, "DrawnVobs", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnVobs, nullptr );
     TwAddVarRO( Bar_Info, "DrawnTriangles", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTriangles, nullptr );
+    TwAddVarRO( Bar_Info, "DrawnTriangles GBuffer", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesGBuffer, nullptr );
+    TwAddVarRO( Bar_Info, "DrawnTriangles Alpha blend and decals", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesAlphaBlendsAndDecals, nullptr );
+    TwAddVarRO( Bar_Info, "DrawnTriangles Local lights", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesLocalLights, nullptr );
+    TwAddVarRO( Bar_Info, "DrawnTriangles Sun", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnTrianglesSun, nullptr );
     TwAddVarRO( Bar_Info, "VobUpdates", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameVobUpdates, nullptr );
     TwAddVarRO( Bar_Info, "DrawnLights", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameDrawnLights, nullptr );
     TwAddVarRO( Bar_Info, "SectionsDrawn", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.FrameNumSectionsDrawn, nullptr );
@@ -270,15 +275,104 @@ XRESULT BaseAntTweakBar::Init() {
 
     TwAddVarRO( Bar_Info, "FarPlane", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.FarPlane, nullptr );
     TwAddVarRO( Bar_Info, "NearPlane", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.NearPlane, nullptr );
+
+    TwAddVarRO( Bar_Info, "DrawWorldForSun", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t25, nullptr );
+    TwAddVarRO( Bar_Info, "World push heap", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t21, nullptr );
+    TwAddVarRO( Bar_Info, "World submission", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t22, nullptr );
+    TwAddVarRO( Bar_Info, "Begin main", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t23, nullptr );
+    TwAddVarRO( Bar_Info, "Begin shadow", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t24, nullptr );
+
+    TwAddVarRO( Bar_Info, "FreeMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.BetweenSetCamera_OnStartWorldRenderMs, nullptr );
+    TwAddVarRO( Bar_Info, "original_zCWorldRender", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.timer3, nullptr );
+    TwAddVarRO( Bar_Info, "after rendering, between next", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.timer2, nullptr );
+    TwAddVarRO( Bar_Info, "since EndFrame to onStartWorldRendering", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.timer0, nullptr );
+    TwAddVarRO( Bar_Info, "OnRemovedVob", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t6, nullptr );
+    TwAddVarRO( Bar_Info, "OnAddVob", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t7, nullptr );
+    TwAddVarRO( Bar_Info, "OnWorldUpdate", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t8, nullptr );
+    TwAddVarRO( Bar_Info, "OnVobMoved", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t9, nullptr );
+    TwAddVarRO( Bar_Info, "Decals", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t10, nullptr );
+    TwAddVarRO( Bar_Info, "Sky", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t11, nullptr );
+    TwAddVarRO( Bar_Info, "HBAO", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t12, nullptr );
+    TwAddVarRO( Bar_Info, "Alpha blends", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t13, nullptr );
+    TwAddVarRO( Bar_Info, "DrawDecal culling OnStartWorldRendering", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t14, nullptr );
+    TwAddVarRO( Bar_Info, "DrawDecal submission OnStartWorldRendering", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t15, nullptr );
+    TwAddVarRO( Bar_Info, "DrawDecal culling DrawVOBsInstanced", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t18, nullptr );
+    TwAddVarRO( Bar_Info, "DrawDecal submission DrawVOBsInstanced", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t19, nullptr );
+    TwAddVarRO( Bar_Info, "DrawParticle simple culling", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t16, nullptr );
+    TwAddVarRO( Bar_Info, "DrawParticle simple submission", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t17, nullptr );
+    TwAddVarRO( Bar_Info, "Update moprh meshe", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t20, nullptr );
+    TwAddVarRO( Bar_Info, "t0", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t0, nullptr );
+    TwAddVarRO( Bar_Info, "t1", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t1, nullptr );
+    TwAddVarRO( Bar_Info, "t2", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t2, nullptr );
+    TwAddVarRO( Bar_Info, "t3", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t3, nullptr );
+    TwAddVarRO( Bar_Info, "t4", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t4, nullptr );
+    TwAddVarRO( Bar_Info, "t5", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.t5, nullptr );
+    TwAddVarRO( Bar_Info, "TotalMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.TotalMS, nullptr );
+    TwAddVarRO( Bar_Info, "TotalD3D11Ms", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.TotalD3D11Ms, nullptr );
+
     //TwAddVarRO(Bar_Info, "VOBVerticesDataSize", TW_TYPE_UINT32, &Engine::GAPI->GetRendererState().RendererInfo.VOBVerticesDataSize, nullptr);
     //TwAddVarRO(Bar_Info, "SkeletalVerticesDataSize", TW_TYPE_UINT32, &Engine::GAPI->GetRendererState().RendererInfo.SkeletalVerticesDataSize, nullptr);
 
-    TwAddVarRO( Bar_Info, "WorldMeshMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WorldMeshMS, nullptr );
-    TwAddVarRO( Bar_Info, "VobsMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.VobsMS, nullptr );
-    TwAddVarRO( Bar_Info, "SkeletalMeshesMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.SkeletalMeshesMS, nullptr );
-    TwAddVarRO( Bar_Info, "LightingMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.LightingMS, nullptr );
-    TwAddVarRO( Bar_Info, "TotalMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.TotalMS, nullptr );
+    //TwAddVarRO( Bar_Info, "PercentOfCulledNodes", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.PercentOfCulledNodes, nullptr );
+    //TwAddVarRO( Bar_Info, "PercentOfCulledWorldBatches", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.PercentOfCulledWorldBatches, nullptr );
+    TwAddVarRO( Bar_Info, "DelayKickOccluderRenderMainCameraMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.DelayKickOccluderRenderMainCameraMs, nullptr );
+    TwAddVarRO( Bar_Info, "DelayKickOccluderRenderShadowMapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.DelayKickOccluderRenderShadowMapMs, nullptr );
+    TwAddVarRO( Bar_Info, "OccluderRenderMainCameraMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.OccluderRenderMainCameraMs, nullptr );
+    TwAddVarRO( Bar_Info, "OccluderRenderShadowMapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.OccluderRenderShadowMapMs, nullptr );
+    TwAddVarRO( Bar_Info, "CollectVisibleVobsMainCameraMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.CollectVisibleVobsMainCameraMs, nullptr );
+    TwAddVarRO( Bar_Info, "CollectVisibleMobsMainCameraMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.CollectVisibleMobsMainCameraMs, nullptr );
+    TwAddVarRO( Bar_Info, "CollectVisibleLightsMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.CollectVisibleLightsMs, nullptr );
+    TwAddVarRO( Bar_Info, "CollectVisibleVobsShadowMapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.CollectVisibleVobsShadowMapMs, nullptr );
+    TwAddVarRO( Bar_Info, "CollectVisibleMobsShadowMapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.CollectVisibleMobsShadowMapMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForRenderMainCameraMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForRenderMainCameraMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForCollectVobsMainCameraMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForCollectVobsMainCameraMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForCollectMobsMainCameraMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForCollectMobsMainCameraMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForCollectLightsMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForCollectLightsMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForShadowMapsMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForShadowMapsMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForShadowMapsMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForShadowMapsMs, nullptr );
+    TwAddVarRO( Bar_Info, "RenderShadowMapsMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.RenderShadowMapsMs, nullptr );
+    TwAddVarRO( Bar_Info, "RenderShadowMapsSkeletalMeshesMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.RenderShadowMapsSkeletalMeshesMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForCollectVobsShadowMapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForCollectVobsShadowMapMs, nullptr );
+    TwAddVarRO( Bar_Info, "WaitingForCollectMobsShadowMapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WaitingForCollectMobsShadowMapMs, nullptr );
+    TwAddVarRO( Bar_Info, "RenderMainCameraMobsMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.RenderMainCameraMobsMs, nullptr );
 
+    TwAddVarRO( Bar_Info, "MapUnmapGlobalMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.MapUnmapGlobalMs, nullptr );
+    TwAddVarRO( Bar_Info, "MapUnmapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.MapUnmapMs, nullptr );
+
+    TwAddVarRO( Bar_Info, "OnBeginFrameMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.OnBeginFrameMs, nullptr );
+    TwAddVarRO( Bar_Info, "OnStartWorldRenderingMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.OnStartWorldRenderingMs, nullptr );
+    TwAddVarRO( Bar_Info, "OnEndFrameMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.OnEndFrameMs, nullptr );
+    TwAddVarRO( Bar_Info, "BetweenOnBeginFrame_OnStartWorldRenderingMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.BetweenOnBeginFrame_OnStartWorldRenderingMs, nullptr );
+    TwAddVarRO( Bar_Info, "BetweenOnStartWorldRendering_OnEndFrameMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.BetweenOnStartWorldRendering_OnEndFrameMs, nullptr );
+    TwAddVarRO( Bar_Info, "BetweenOnEndFrame_OnBeginFrameMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.BetweenOnEndFrame_OnBeginFrameMs, nullptr );
+    TwAddVarRO( Bar_Info, "DrawWorldMeshNaiveMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.DrawWorldMeshNaiveMs, nullptr );
+    TwAddVarRO( Bar_Info, "OnStartWorldRenderRestMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.OnStartWorldRenderRestMs, nullptr );
+
+    TwAddVarRO( Bar_Info, "DrawVobsInnerMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.DrawVobsInnerMs, nullptr );
+    TwAddVarRO( Bar_Info, "DrawVobsShadowMapMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.DrawVobsShadowMapMs, nullptr );
+    TwAddVarRO( Bar_Info, "VisibilityTestMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.VisibilityTestMs, nullptr );
+    TwAddVarRO( Bar_Info, "VisibilityTestPrepMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.VisibilityTestPrepMs, nullptr );
+    TwAddVarRO( Bar_Info, "VisibilityTestTriangleInnerMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.VisibilityTestTriangleInnerMs, nullptr );
+    TwAddVarRO( Bar_Info, "NumOfFrustumTests", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfFrustumTests, nullptr );
+    TwAddVarRO( Bar_Info, "NumOfFrustumTestsCulled", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfFrustumTestsCulled, nullptr );
+    TwAddVarRO( Bar_Info, "NumOfVisibilityTests", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfVisibilityTests, nullptr );
+    TwAddVarRO( Bar_Info, "NumOfVisibilityTestsCulled", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfVisibilityTestsCulled, nullptr );
+    TwAddVarRO( Bar_Info, "NumOfAdditionallyCulled", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfAdditionallyCulled, nullptr );
+    TwAddVarRO( Bar_Info, "NumOfMarkedAsVisible", TW_TYPE_INT32, &Engine::GAPI->GetRendererState().RendererInfo.Timing.NumOfMarkedAsVisible, nullptr );
+    TwAddVarRO( Bar_Info, "WorldMeshMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.WorldMeshMS, nullptr );
+
+    TwAddVarRO( Bar_Info, "DrawWorldMeshMs", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.DrawWorldMeshMs, nullptr );
+    //TwAddVarRO( Bar_Info, "timer0", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.timer0, nullptr );
+    TwAddVarRO( Bar_Info, "timer1", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.timer1, nullptr );
+    //TwAddVarRO( Bar_Info, "timer2", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.timer2, nullptr );
+    TwAddVarRO( Bar_Info, "VobsMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.VobsMS, nullptr );
+    TwAddVarRO( Bar_Info, "LightingMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.LightingMS, nullptr );
+    
+    TwAddVarRO( Bar_Info, "TotalMS", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.TotalMS, nullptr );
+    TwAddVarRO( Bar_Info, "TotalD3D11Ms", TW_TYPE_FLOAT, &Engine::GAPI->GetRendererState().RendererInfo.Timing.TotalD3D11Ms, nullptr );
+
+
+    TwAddVarRO( Bar_Info, "MostTrianglesInCPUCulling,", TW_TYPE_UINT32, &Engine::GAPI->GetRendererState().RendererInfo.MostTrianglesInCPUCulling, nullptr );
     TwAddVarRO( Bar_Info, "SC_PipelineStates,", TW_TYPE_UINT32, &Engine::GAPI->GetRendererState().RendererInfo.FramePipelineStates, nullptr );
     TwAddVarRO( Bar_Info, "SC_Textures,", TW_TYPE_UINT32, &Engine::GAPI->GetRendererState().RendererInfo.StateChangesByState[GothicRendererInfo::SC_TX], nullptr );
     TwAddVarRO( Bar_Info, "SC_ConstantBuffer,", TW_TYPE_UINT32, &Engine::GAPI->GetRendererState().RendererInfo.StateChangesByState[GothicRendererInfo::SC_CB], nullptr );

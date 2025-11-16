@@ -286,9 +286,9 @@ void GVegetationBox::InitSpotsRandom( const std::vector<XMFLOAT3>& trisInside, E
 
 /** Draws this vegetation box */
 void GVegetationBox::RenderVegetation( const XMFLOAT3& eye ) {
-    float drawRadius = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius;
+    float drawRadius = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius;
 
-    float dist = Toolbox::ComputePointAABBDistance( eye, BoxMin, BoxMax );
+    float dist = Toolbox::ComputePointAABBDistanceXZ( eye, BoxMin, BoxMax );
     if ( dist > drawRadius )
         return;
 

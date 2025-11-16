@@ -855,7 +855,7 @@ void D2DEditorView::UpdateSelectionPanel() {
     }
 
 	if ( Selection.SelectedMesh ) {
-		WorldMeshInfo* info = (WorldMeshInfo*)Selection.SelectedMesh;
+		MeshInfo* info = (MeshInfo*)Selection.SelectedMesh;
 		MaterialInfo* mi;
 
 		if ( Selection.SelectedMaterial )
@@ -1078,27 +1078,7 @@ bool D2DEditorView::OnWindowMessage( HWND hWnd, unsigned int msg, WPARAM wParam,
 		case VK_DELETE:
 
 			OnDelete();
-			break;
-
-		case VK_SPACE:
-			if ( Selection.SelectedMesh ) {
-				SmoothMesh( (WorldMeshInfo*)Selection.SelectedMesh, true );
-
-				if ( Selection.SelectedMaterial && Selection.SelectedMaterial->GetTexture() ) {
-					MaterialInfo* info = Engine::GAPI->GetMaterialInfoFrom( Selection.SelectedMaterial->GetTexture() );
-
-					if ( info ) {
-#if ENABLE_TESSELATION > 0
-						// Set the offline-tesselation factor
-						info->TextureTesselationSettings.buffer.VT_TesselationFactor = 2;
-#endif
-
-						// Overwrite shader
-						info->TesselationShaderPair = "PNAEN_Tesselation";
-					}
-				}
-			}
-			break;
+			break;			
 		}
 		break;
 
@@ -1340,37 +1320,7 @@ void D2DEditorView::TextureSettingsSliderChanged( SV_Slider* sender, void* userd
 			info->buffer.SpecularIntensity = sender->GetValue();
 		} else if ( sender == v->SelectedTexSpecPowerSlider->GetSlider() ) {
 			info->buffer.SpecularPower = sender->GetValue();
-		} else if ( sender == v->SelectedTexDisplacementSlider->GetSlider() && v->Selection.SelectedMesh ) {
-#if ENABLE_TESSELATION > 0
-			WorldMeshInfo* mesh = (WorldMeshInfo*)v->Selection.SelectedMesh; // TODO: Make this nicer
-			mesh->TesselationSettings.buffer.VT_DisplacementStrength = sender->GetValue();
-			mesh->TesselationSettings.UpdateConstantbuffer();
-
-			info->TextureTesselationSettings.buffer.VT_DisplacementStrength = sender->GetValue();
-#endif
-		} else if ( sender == v->SelectedMeshTessAmountSlider->GetSlider() && v->Selection.SelectedMesh ) {
-#if ENABLE_TESSELATION > 0
-			WorldMeshInfo* mesh = (WorldMeshInfo*)v->Selection.SelectedMesh; // TODO: Make this nicer
-
-			if ( !mesh->MeshIndexBufferPNAEN ) {
-				// Apply tesselation for all meshes using this material, don't tesselate yet
-				Engine::GAPI->ApplyTesselationSettingsForAllMeshPartsUsing( info, sender->GetValue() > 1.0f ? 2 : 1 );
-			}
-
-			mesh->TesselationSettings.buffer.VT_TesselationFactor = sender->GetValue();
-			mesh->TesselationSettings.UpdateConstantbuffer();
-
-			info->TextureTesselationSettings.buffer.VT_TesselationFactor = sender->GetValue();
-#endif
-		} else if ( sender == v->SelectedMeshRoundnessSlider->GetSlider() && v->Selection.SelectedMesh ) {
-#if ENABLE_TESSELATION > 0
-			WorldMeshInfo* mesh = (WorldMeshInfo*)v->Selection.SelectedMesh; // TODO: Make this nicer
-			mesh->TesselationSettings.buffer.VT_Roundness = sender->GetValue();
-			mesh->TesselationSettings.UpdateConstantbuffer();
-
-			info->TextureTesselationSettings.buffer.VT_Roundness = sender->GetValue();
-#endif
-		}
+		} 
 
 		/*else if (sender == v->SelectedTexSpecModulationSlider->GetSlider())
 		{
@@ -1384,79 +1334,6 @@ void D2DEditorView::TextureSettingsSliderChanged( SV_Slider* sender, void* userd
 #endif
 		info->WriteToFile( v->Selection.SelectedMaterial->GetTexture()->GetNameWithoutExt() );
 	}
-}
-
-/** Smoothes a mesh */
-void D2DEditorView::SmoothMesh( WorldMeshInfo* mesh, bool tesselate ) {
-	// Copy old vertices so we can directly write to the vectors again
-	std::vector<ExVertexStruct> vxOld = mesh->Vertices;
-	std::vector<unsigned short> ixOld = mesh->Indices;
-
-	// Smooth
-	//MeshModifier::DoCatmulClark(vxOld, ixOld, mesh->Vertices, mesh->Indices, 1);
-
-	// Remove cracks (= texcoords)
-	/*mesh->Vertices.clear();
-	mesh->Indices.clear();
-	MeshModifier::DropTexcoords(vxOld, ixOld, mesh->Vertices, mesh->Indices);*/
-
-#if ENABLE_TESSELATION > 0
-	// Tesselate if the outcome would still be in 16-bit range
-	if ( tesselate && mesh->Vertices.size() + (mesh->Indices.size() / 3) < 0x0000FFFF ) {
-		std::vector<ExVertexStruct> meshTess;
-		for ( unsigned int i = 0; i < mesh->Indices.size(); i += 3 ) {
-			ExVertexStruct vx[3];
-			vx[0] = mesh->Vertices[mesh->Indices[i]];
-			vx[1] = mesh->Vertices[mesh->Indices[i + 1]];
-			vx[2] = mesh->Vertices[mesh->Indices[i + 2]];
-
-			std::vector<ExVertexStruct> triTess;
-			WorldConverter::TesselateTriangle( vx, triTess, 1 );
-
-			// Append
-			for ( unsigned int v = 0; v < triTess.size(); v++ ) {
-				meshTess.push_back( triTess[v] );
-			}
-		}
-
-		mesh->Vertices.clear();
-		mesh->Indices.clear();
-
-		// Index
-		WorldConverter::IndexVertices( &meshTess[0], meshTess.size(), mesh->Vertices, mesh->Indices );
-	}
-
-	// Create new normals
-	//WorldConverter::GenerateVertexNormals(mesh->Vertices, mesh->Indices);
-
-	MeshModifier::ComputePNAEN18Indices( mesh->Vertices, mesh->Indices, mesh->IndicesPNAEN, true, true );
-	if ( mesh->Vertices.size() >= 0xFFFF ) {
-		// Too large
-		return;
-	}
-
-	// Cleanup
-	SAFE_DELETE(mesh->MeshVertexBuffer);
-	SAFE_DELETE(mesh->MeshIndexBuffer);
-	SAFE_DELETE(mesh->MeshIndexBufferPNAEN);
-
-	// Recreate the buffers
-	Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshVertexBuffer );
-	Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshIndexBufferPNAEN );
-	Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshIndexBuffer );
-
-	// Init and fill them
-	mesh->MeshVertexBuffer->Init( &mesh->Vertices[0], mesh->Vertices.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-	mesh->MeshIndexBufferPNAEN->Init( &mesh->IndicesPNAEN[0], mesh->IndicesPNAEN.size() * sizeof( VERTEX_INDEX ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-	mesh->MeshIndexBuffer->Init( &mesh->Indices[0], mesh->Indices.size() * sizeof( VERTEX_INDEX ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-
-	mesh->TesselationSettings.buffer.VT_TesselationFactor = 2.0f;
-	mesh->TesselationSettings.buffer.VT_DisplacementStrength = 0.5f;
-	mesh->TesselationSettings.UpdateConstantbuffer();
-#endif
-
-	// Mark dirty
-	mesh->SaveInfo = true;
 }
 
 /** Called when a vob was removed from the world */

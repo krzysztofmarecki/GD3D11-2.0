@@ -2,6 +2,9 @@
 #include "D3D11GraphicsEngineBase.h"
 #include "fpslimiter.h"
 #include "GothicAPI.h"
+#include "JobSystem/JobSystem.h"
+
+extern JobSystem g_jobSystem;
 
 struct RenderToDepthStencilBuffer;
 
@@ -40,7 +43,6 @@ struct VobLightInfo;
 class GMesh;
 class GOcean;
 class D3D11HDShader;
-class D3D11OcclusionQuerry;
 struct MeshInfo;
 struct RenderToTextureBuffer;
 class D3D11Effect;
@@ -111,8 +113,7 @@ public:
     virtual XRESULT DrawVertexBuffer( D3D11VertexBuffer* vb, unsigned int numVertices, unsigned int stride = sizeof( ExVertexStruct ) ) override;
 
     /** Draws a vertexbuffer, non-indexed */
-    virtual XRESULT DrawVertexBufferIndexed( D3D11VertexBuffer* vb, D3D11VertexBuffer* ib, unsigned int numIndices, unsigned int indexOffset = 0 ) override;
-    virtual XRESULT DrawVertexBufferIndexedUINT( D3D11VertexBuffer* vb, D3D11VertexBuffer* ib, unsigned int numIndices, unsigned int indexOffset ) override;
+    virtual XRESULT DrawVertexBufferIndexed( const D3D11VertexBuffer* vb, const D3D11VertexBuffer* ib, unsigned int numIndices ) override;
 
     /** Draws a vertexbuffer, non-indexed, binding the FF-Pipe values */
     virtual XRESULT DrawVertexBufferFF( D3D11VertexBuffer* vb, unsigned int numVertices, unsigned int startVertex, unsigned int stride = sizeof( ExVertexStruct ) ) override;
@@ -226,9 +227,7 @@ public:
     virtual XRESULT DrawWorldMesh( bool noTextures = false );
 
     /** Draws a list of mesh infos */
-    XRESULT DrawMeshInfoListAlphablended( const std::vector<std::pair<MeshKey, MeshInfo*>>& list );
-
-    XRESULT DrawWorldMeshW( bool noTextures = false );
+    XRESULT DrawMeshInfoListAlphablended( const std::vector<std::pair<MeshKey, const MeshInfo*>>& list );
 
     /** Draws the static VOBs */
     virtual XRESULT DrawVOBs( bool noTextures = false );
@@ -240,13 +239,15 @@ public:
     virtual void DrawVobSingle( VobInfo* vob, zCCamera& camera ) override;
 
     /** Draws everything around the given position */
-    void XM_CALLCONV DrawWorldAround( FXMVECTOR position, int sectionRange, float vobXZRange, bool cullFront = true, bool dontCull = false );
-    void XM_CALLCONV DrawWorldAround( FXMVECTOR position,
+    void XM_CALLCONV DrawWorldForSun( FXMVECTOR position, int sectionRange, float vobXZRange, bool cullFront = true, bool dontCull = false );
+    void XM_CALLCONV DrawWorldAroundForOmni( FXMVECTOR position,
         float range,
+        __m128 aabbMin,
+        __m128 aabbMax,
         bool cullFront = true,
         bool indoor = false,
         bool noNPCs = false,
-        std::list<VobInfo*>* renderedVobs = nullptr, std::list<SkeletalVobInfo*>* renderedMobs = nullptr, std::map<MeshKey, WorldMeshInfo*, cmpMeshKey>* worldMeshCache = nullptr );
+        std::list<VobInfo*>* renderedVobs = nullptr, std::list<SkeletalVobInfo*>* renderedMobs = nullptr, std::map<MeshKey, MeshInfo*, cmpMeshKey>* worldMeshCache = nullptr );
 
     /** Update morph mesh visual */
     void UpdateMorphMeshVisual();
@@ -254,11 +255,19 @@ public:
     /** Draws the static vobs instanced */
     XRESULT DrawVOBsInstanced();
 
+    void DrawVobsInner(int vobsNum, const std::unique_ptr<D3D11VertexBuffer>& dynamicInstancingBuffer,
+            const std::unique_ptr<D3D11ConstantBuffer>& OutdoorSmallVobsConstantBuffer, const std::unique_ptr<D3D11ConstantBuffer>& OutdoorVobsConstantBuffer,
+            std::unordered_map< BaseVisualInfo*, std::vector<VobInstanceInfo>>& vobInstances, std::unordered_map< BaseVisualInfo*, int >& vobStartLocation,
+            std::list<std::tuple<MeshKey, MeshVisualInfo*, MeshInfo*, size_t>>& AlphaMeshes);
+
     /** Applys the lighting to the scene */
     XRESULT DrawLighting( std::vector<VobLightInfo*>& lights );
 
+
     /** Called when we started to render the world */
     virtual XRESULT OnStartWorldRendering();
+
+    void KickCulling();
 
     /** Draws the sky using the GSky-Object */
     virtual XRESULT DrawSky();
@@ -269,16 +278,15 @@ public:
     /** Renders the shadowmaps for a pointlight */
     void XM_CALLCONV RenderShadowCube( FXMVECTOR position,
         float range,
+        __m128 aabbMin,
+        __m128 aabbMax,
         const RenderToDepthStencilBuffer& targetCube,
         Microsoft::WRL::ComPtr<ID3D11DepthStencilView> face,
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> debugRTV,
         bool cullFront = true,
         bool indoor = false,
         bool noNPCs = false,
-        std::list<VobInfo*>* renderedVobs = nullptr, std::list<SkeletalVobInfo*>* renderedMobs = nullptr, std::map<MeshKey, WorldMeshInfo*, cmpMeshKey>* worldMeshCache = nullptr );
-
-    /** Updates the occlusion for the bsp-tree */
-    void UpdateOcclusion();
+        std::list<VobInfo*>* renderedVobs = nullptr, std::list<SkeletalVobInfo*>* renderedMobs = nullptr, std::map<MeshKey, MeshInfo*, cmpMeshKey>* worldMeshCache = nullptr );
 
     /** Recreates the renderstates */
     XRESULT UpdateRenderStates() override;
@@ -344,8 +352,6 @@ public:
 protected:
     std::unique_ptr<FpsLimiter> m_FrameLimiter;
     int m_LastFrameLimit;
-    /** Test draw world */
-    void TestDrawWorldMesh();
 
     D3D11PointLight* DebugPointlight;
 
@@ -371,7 +377,8 @@ protected:
     /** Temp-Arrays for storing data to be put in constant buffers */
     XMFLOAT4X4 Temp2D3DXMatrix[2];
     float2 Temp2Float2[2];
-    std::unique_ptr<D3D11VertexBuffer> DynamicInstancingBuffer;
+    std::unique_ptr<D3D11VertexBuffer> DynamicInstancingBufferMainCamera;
+    std::unique_ptr<D3D11VertexBuffer> DynamicInstancingBufferSun;
 
     /** Post processing */
     std::unique_ptr<D3D11PfxRenderer> PfxRenderer;
@@ -386,7 +393,6 @@ protected:
 
     /** Shadowing */
     std::unique_ptr<RenderToDepthStencilBuffer> WorldShadowmap1;
-    std::vector<VobInfo*> RenderedVobs;
 
     /** Modulate Quad Marks */
     std::vector<std::pair<zCQuadMark*, const QuadMarkInfo*>> MulQuadMarks;
@@ -398,16 +404,39 @@ protected:
     std::unique_ptr<D2DView> UIView;
 
     /** List of water surfaces for this frame */
-    std::unordered_map<zCTexture*, std::vector<WorldMeshInfo*>> FrameWaterSurfaces;
+    std::unordered_map<zCTexture*, std::vector<const MeshInfo*>> FrameWaterSurfaces;
 
     /** List of worldmeshes we have to render using alphablending */
-    std::vector<std::pair<MeshKey, MeshInfo*>> FrameTransparencyMeshes;
+    std::vector<std::pair<MeshKey, const MeshInfo*>> FrameTransparencyMeshes;
 
     /** List of portal worldmeshes we have to render using alphablending */
-    std::vector<std::pair<MeshKey, MeshInfo*>> FrameTransparencyMeshesPortal;
+    std::vector<std::pair<MeshKey, const MeshInfo*>> FrameTransparencyMeshesPortal;
 
     /** List of waterfall worldmeshes we have to render using alphablending */
-    std::vector<std::pair<MeshKey, MeshInfo*>> FrameTransparencyMeshesWaterfall;
+    std::vector<std::pair<MeshKey, const MeshInfo*>> FrameTransparencyMeshesWaterfall;
+
+    CullingMetadata cullingMetadataMainCamera;
+    CullingMetadata cullingMetadataShadow;
+
+    RenderOccludersAllocationCache RenderOccludersAllocationCacheMainCamera;
+    RenderOccludersAllocationCache RenderOccludersAllocationCacheShadow;
+
+    CollectVisibleVobsAllocationCache CollectVisibleVobsAllocationCacheMainCamera;
+    CollectVisibleVobsAllocationCache CollectVisibleVobsAllocationCacheShadow;
+
+    std::unique_ptr<JobSystem::Counter> counterRenderMainCamera;
+    std::unique_ptr<JobSystem::Counter> counterCollectVobsMainCamera;
+    std::unique_ptr<JobSystem::Counter> counterCollectMobsMainCamera;
+    std::unique_ptr<JobSystem::Counter> counterCollectLights;
+
+    std::unique_ptr<JobSystem::Counter> counterRenderShadow;
+    std::unique_ptr<JobSystem::Counter> counterCollectVobsShadow;
+    std::unique_ptr<JobSystem::Counter> counterCollectMobsShadow;
+
+    OcclusionCullingPayload payloadMainCamera;
+    OcclusionCullingPayload payloadShadow;
+
+    std::future<void> RenderCollectShadow;
 
     /** Reflection */
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ReflectionCube;
@@ -422,8 +451,15 @@ protected:
     D3D11VertexBuffer* QuadVertexBuffer;
     D3D11VertexBuffer* QuadIndexBuffer;
 
-    /** Occlusion query manager */
-    std::unique_ptr<D3D11OcclusionQuerry> Occlusion;
+    /* Culling */
+    std::unique_ptr<OcclusionCulling> cullingMainCamera;
+    std::unique_ptr<OcclusionCulling> cullingSun;
+
+    /* Data for sun shadow rendering, calculated at the begining of the frame*/
+    XMMATRIX viewMatrixShadow;
+    XMMATRIX projectionMatrixShadowRendering;
+    __m128 cameraPosShadow;
+    __m128 lookAtShadow;
 
     /** Temporary vertex buffers */
     std::unique_ptr<D3D11VertexBuffer> TempPolysVertexBuffer;

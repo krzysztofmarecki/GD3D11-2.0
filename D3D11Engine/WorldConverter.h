@@ -11,7 +11,7 @@
 #include "WorldObjects.h"
 
 /** Square size of a single world-section */
-const float WORLD_SECTION_SIZE = 16000;
+const float WORLD_2D_SECTION_SIZE = 16000;
 
 const float4 DEFAULT_LIGHTMAP_POLY_COLOR_F = float4( 0.05f, 0.05f, 0.05f, 0.05f );
 const DWORD DEFAULT_LIGHTMAP_POLY_COLOR = DEFAULT_LIGHTMAP_POLY_COLOR_F.ToDWORD();
@@ -28,16 +28,17 @@ public:
     virtual ~WorldConverter();
 
     /** Collects all world-polys in the specific range. Drops all materials that have no alphablending */
-    static void WorldMeshCollectPolyRange( const float3& position, float range, std::map<int, std::map<int, WorldMeshSectionInfo>>& inSections, std::map<MeshKey, WorldMeshInfo*, cmpMeshKey>& outMeshes );
+    static void WorldMeshCollectPolyRange( const float3& position, float range, std::map<int, std::map<int, WorldMeshSectionInfo>>& inSections, std::map<MeshKey, MeshInfo*, cmpMeshKey>& outMeshes );
 
     /** Converts the worldmesh into a more usable format */
-    static HRESULT ConvertWorldMesh( zCPolygon** polys, unsigned int numPolygons, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections, WorldInfo* info, MeshInfo** outWrappedMesh, bool indoorLocation );
+    static HRESULT ConvertWorldMesh( zCPolygon** polys, unsigned int numPolygons, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections2D, WorldInfo* info, bool indoorLocation );
 
     /** Converts a loaded custommesh to be the worldmesh */
-    static XRESULT LoadWorldMeshFromFile( const std::string& file, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections, WorldInfo* info, MeshInfo** outWrappedMesh );
+    static XRESULT LoadWorldMeshFromFile( const std::string& file, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections, WorldInfo* info );
 
     /** Returns what section the given position is in */
-    static INT2 GetSectionOfPos( const float3& pos );
+    static INT3 GetSectionOfPos3D( const float3& pos, const unsigned sectionSize = WORLD_2D_SECTION_SIZE );
+    static INT2 GetSectionOfPos( const float3& pos, const unsigned sectionSize = WORLD_2D_SECTION_SIZE );
 
     /** Converts a world polygon triangle fan to a vertex list */
     static void TriangleFanToList( ExVertexStruct* input, unsigned int numInputVertices, std::vector<ExVertexStruct>* outVertices );
@@ -73,8 +74,8 @@ public:
     static void UpdateQuadMarkInfo( QuadMarkInfo* info, zCQuadMark* mark, const float3& position );
 
     /** Indexes the given vertex array */
-    static void IndexVertices( ExVertexStruct* input, unsigned int numInputVertices, std::vector<ExVertexStruct>& outVertices, std::vector<VERTEX_INDEX>& outIndices );
-    static void IndexVertices( ExVertexStruct* input, unsigned int numInputVertices, std::vector<ExVertexStruct>& outVertices, std::vector<unsigned int>& outIndices );
+    template<class T, class U>
+    static void IndexVertices( const T* input, unsigned int numInputVertices, std::vector<T>& outVertices, std::vector<U>& outIndices );
 
     /** Marks the edges of the mesh */
     static void MarkEdges( std::vector<ExVertexStruct>& vertices, std::vector<VERTEX_INDEX>& indices );
@@ -100,15 +101,9 @@ public:
     /** Turns a MeshInfo into PNAEN */
     static void CreatePNAENInfoFor( MeshInfo* mesh, bool softNormals = false );
     static void CreatePNAENInfoFor( SkeletalMeshInfo* mesh, MeshInfo* bindPoseMesh, bool softNormals = false );
-    static void CreatePNAENInfoFor( WorldMeshInfo* mesh, bool softNormals = false );
 #endif
 
     /** Converts ExVertexStruct into a zCPolygon*-Attay */
     static void ConvertExVerticesTozCPolygons( const std::vector<ExVertexStruct>& vertices, const std::vector<VERTEX_INDEX>& indices, zCMaterial* material, std::vector<zCPolygon*>& polyArray );
-
-#if ENABLE_TESSELATION > 0
-    /** Tesselates the given mesh the given amount of times */
-    static void TesselateMesh( WorldMeshInfo* mesh, int amount = 1 );
-#endif
 };
 

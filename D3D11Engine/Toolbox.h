@@ -158,9 +158,11 @@ namespace Toolbox {
 
     /** Returns whether two AABBs are intersecting or not */
     bool AABBsOverlapping( const XMFLOAT3& minA, const XMFLOAT3& maxA, const XMFLOAT3& minB, const XMFLOAT3& maxB );
+    bool AABBsOverlapping( __m128 minA, __m128 maxA, __m128 minB, __m128 maxB );
 
     /** Does a ray vs aabb test */
     bool IntersectBox( const XMFLOAT3& min, const XMFLOAT3& max, const XMFLOAT3& origin, const XMFLOAT3& direction, float& t );
+    bool IntersectBox( const XMFLOAT3& min, const XMFLOAT3& max, const XMFLOAT3& origin, const XMFLOAT3& direction, float& tEnter, float& tExit );
 
     /** Does a ray vs aabb test */
     bool IntersectTri( const XMFLOAT3& v0, const XMFLOAT3& v1, const XMFLOAT3& v2, const XMFLOAT3& origin, const XMFLOAT3& direction, float& u, float& v, float& t );
@@ -170,6 +172,17 @@ namespace Toolbox {
 
     /** Computes the distance of a point to an AABB */
     float ComputePointAABBDistance( const XMFLOAT3& p, const XMFLOAT3& min, const XMFLOAT3& max );
+    inline float ComputePointAABBDistance( const XMFLOAT3& p, const __m128 min, const __m128 max ) { return ComputePointAABBDistance( p, XMFLOAT3( min.m128_f32 ), XMFLOAT3( max.m128_f32 ) ); };
+
+    /** Computes the squared distance of a point to an AABB in XZ, ignoring Y */
+    float ComputePointAABBDistanceXZSquared( const XMFLOAT3& p, const XMFLOAT3& min, const XMFLOAT3& max );
+    float ComputePointAABBDistanceXZSquared( const __m128& p, const __m128& min, const __m128& max );
+    float ComputePointAABBDistanceSquared( const __m128& p, const __m128& min, const __m128& max );
+
+    /** Computes the distance of a point to an AABB in XZ, ignoring Y */
+    float ComputePointAABBDistanceXZ( const XMFLOAT3& p, const XMFLOAT3& min, const XMFLOAT3& max );
+
+    float CalculateTriangleArea( float3 p0, float3 p1, float3 p2 );
 
     /** Returns whether the given file exists */
     bool FileExists( const std::string& file );
@@ -182,4 +195,9 @@ namespace Toolbox {
 
     /** Returns the elapsed milliseconds since first execution of this method */
     DWORD timeSinceStartMs();
+
+    zTBBox3D TransformBB( const zTBBox3D bb, XMMATRIX transform );
+
+    /** Calculates real near plane for reverse-z projection*/
+    const float GetRealNearPlane( const XMMATRIX& proj );
 }

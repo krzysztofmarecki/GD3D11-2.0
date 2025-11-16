@@ -1,9 +1,10 @@
-# GD3D11 (Gothic Direct3D 11) Renderer [![GitHub Actions](https://github.com/kirides/GD3D11/actions/workflows/build.yml/badge.svg)](https://github.com/Kirides/GD3D11/actions) [![GitHub release (latest by date including pre-releases)](https://img.shields.io/github/v/release/Kirides/GD3D11?include_prereleases)](https://github.com/Kirides/GD3D11/releases)
+
+
+# GD3D11 2.0 (Gothic Direct3D 11 2.0) Renderer [![GitHub Actions](https://github.com/krzysztofmarecki/GD3D11-2.0/actions/workflows/build.yml/badge.svg)](https://github.com/krzysztofmarecki/GD3D11-2.0/actions) [![GitHub release (latest by date including pre-releases)](https://img.shields.io/github/v/release/krzysztofmarecki/GD3D11-2.0?include_prereleases)](https://github.com/krzysztofmarecki/GD3D11-2.0/releases)
 
 This mod for the games **Gothic** and **Gothic II** brings the engine of those games into a more modern state. Through a custom implementation of the DirectDraw-API and using hooking and assembler-code-modifications of Gothic's internal engine calls, this mod completely replaces Gothic's old rendering architecture.
 
-The new renderer is able to utilize more of the current GPU generation's power. Since Gothic's engine in its original state tries to cull as much as possible, this takes a lot of work from the CPU, which was slowing down the game even on today's processors. While the original renderer did a really great job with the tech from 2002, GPUs have grown much faster. And now, that they can actually use their power to render, we not only get a big performance boost on most systems, but also more features:
-
+## GD3D11 1.0 features
 * Dynamic Shadows
 * Increased draw distance
 * Increased Performance
@@ -14,22 +15,28 @@ The new renderer is able to utilize more of the current GPU generation's power. 
 * Normalmapping
 * Full DynamicLighting
 * Vegetationgeneration
-* Hardware Tessellation
 * Editor-Panel to insert some of the renderers features into the world
 * Custom-Built UI-Framework based on Direct2D
 * Rewritten bink player for better compatibility with bink videos
 * FPS-Limiter
+## GD3D11 2.0 new features
+* Fixed sun shadow popping - geometry is now properly taken into account, no matter how far it is
+	* this is what required the biggest rewrite in order to not kill CPU performance
+* New frustum and occlusion culling - completely new system purely on CPU, without poping and artifacts, 4-10x reduction in drawn triangles on long draw distances at Archolos. The more stuff on the screen, the bigger gains.
+* Fiber based job system - most of the culling is done in parallel to main thread
+*  Fixed leaks from local lights when chosen option to update dynamic or all light's shadows - the most visible in the latter one
+
+In other words better graphics and better performance.
 
 ## Installation & Usage
 > **Note**: In the past there used to be separate files for Gothic 1 and Gothic 2, this has now changed since the mod will automatically detect the game.
-1. Download the **GD3D11-*LATEST_VERSION*-ci.zip** file from the **Assets** section in the latest release of this repository (e.g. [kirides/releases](https://github.com/kirides/GD3D11/releases/latest)).
+1. Download the **GD3D11-*LATEST_VERSION*-ci.zip** file from the **Assets** section in the latest release of this repository.
 3. Unpack the zip file and copy the content into the `Gothic\system\` or `Gothic2\system\` game folder.
-4. When starting the game you should see the version number of GD3D11 in the top-left corner.
-5. As soon as you start the game for the first time after the installation you should press F11 to open the renderer menu and press `Apply(*)`. This saves all the options to `Gothic(2)\system\GD3D11\UserSettings.ini`.
+4. Enjoy
 
 ## Bugs & Problems
 
-If you have problems with building GD3D11 after following these instructions or experience bugs/problems with GD3D11 itself, open an issue on this GitHub page or post in the D3D11 thread on ["World of Gothic" (WOG)](http://forum.worldofplayers.de/forum/forums/104-Editing).  
+If you have problems with building GD3D11 after following these instructions or experience bugs/problems with GD3D11 itself, open an issue on this GitHub page.
 But first take a look at the [KNOWN ISSUES](./known_issues.md)
 
 ## Building
@@ -71,6 +78,8 @@ When using a Release target, those same exceptions will very likely stop the exe
 - HBAO+ files from [dboleslawski/VVVV.HBAOPlus](https://github.com/dboleslawski/VVVV.HBAOPlus/tree/master/Dependencies/NVIDIA-HBAOPlus)
 - [AntTweakBar](https://sourceforge.net/projects/anttweakbar/)
 - [assimp](https://github.com/assimp/assimp)
+- [Occlusion Culling](https://github.com/krzysztofmarecki/MaskedOcclusionCulling)
+- [Job System](https://github.com/krzysztofmarecki/JobSystem)
 
 ## Special Thanks
 
@@ -88,3 +97,4 @@ When using a Release target, those same exceptions will very likely stop the exe
 ## License
 
 - HBAO+ is licensed under [GameWorks Binary SDK EULA](https://developer.nvidia.com/gameworks-sdk-eula)
+- Masked Occlusion Culling is licenced under [Apache 2.0](https://github.com/krzysztofmarecki/MaskedOcclusionCulling/blob/master/license.txt)

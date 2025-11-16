@@ -37,7 +37,10 @@ float4 SharpenSample(Texture2D tx, float2 uv, float strength = 0.8f)
 	
 	// run linear blur
 	float3 mask = 0.0f;
-	float4 sample = tx.Sample(SS_Linear, uv);
+	const float4 center = tx.Sample(SS_Linear, uv);
+    float3 aabbMin = center.rgb;
+    float3 aabbMax = center.rgb;
+
 	
 	const int N = 3;
 	for(int y=0;y<N;y++)
@@ -45,15 +48,20 @@ float4 SharpenSample(Texture2D tx, float2 uv, float strength = 0.8f)
 		for(int x=0;x<N;x++)
 		{
 			float2 offset = float2(x - N/2, y - N/2) * (1.0f / G_TextureSize);
-			mask += tx.Sample(SS_Linear, uv + offset).rgb;
+			float3 currentSample = tx.Sample(SS_Linear, uv + offset).rgb;
+            aabbMin = min(aabbMin, currentSample);
+            aabbMax = max(aabbMax, currentSample);
+            mask += currentSample;
 		}
 	}
 	
 	mask /= N*N;
 	
-	mask = max(0, sample.rgb - mask);
+	mask = max(0, center.rgb - mask);
+
+    const float3 sharpenedRGB = clamp(center + mask * strength, aabbMin, aabbMax);
 	
-	return sample + float4(mask * strength, 0);
+	return float4(sharpenedRGB, center.a);
 }
 
 //--------------------------------------------------------------------------------------

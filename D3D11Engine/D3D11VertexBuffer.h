@@ -11,7 +11,7 @@ enum XRESULT;
 
 class D3D11VertexBuffer {
 public:
-    D3D11VertexBuffer();
+    D3D11VertexBuffer(std::string name = "");
     ~D3D11VertexBuffer();
 
     /** Layed out for D3D11*/
@@ -45,7 +45,7 @@ public:
     };
 
     /** Creates the vertexbuffer with the given arguments */
-    XRESULT Init( void* initData, unsigned int sizeInBytes, EBindFlags EBindFlags = B_VERTEXBUFFER, EUsageFlags usage = EUsageFlags::U_DEFAULT, ECPUAccessFlags cpuAccess = ECPUAccessFlags::CA_NONE, const std::string& fileName = "", unsigned int structuredByteSize = 0 );
+    XRESULT Init( const void* initData, unsigned int sizeInBytes, EBindFlags EBindFlags = B_VERTEXBUFFER, EUsageFlags usage = EUsageFlags::U_DEFAULT, ECPUAccessFlags cpuAccess = ECPUAccessFlags::CA_NONE, const std::string& fileName = "", unsigned int structuredByteSize = 0 );
 
     /** Updates the vertexbuffer with the given data */
     XRESULT UpdateBuffer( void* data, UINT size = 0 );
@@ -63,7 +63,9 @@ public:
     XRESULT OptimizeFaces( VERTEX_INDEX* indices, byte* vertices, unsigned int numIndices, unsigned int numVertices, unsigned int stride );
 
     /** Returns the D3D11-Buffer object */
-    Microsoft::WRL::ComPtr <ID3D11Buffer>& GetVertexBuffer();
+    const Microsoft::WRL::ComPtr <ID3D11Buffer>& GetVertexBuffer() const;
+
+    void EnsureSize( unsigned requestedCapacity );
 
     /** Returns the size in bytes of this buffer */
     unsigned int GetSizeInBytes() const;
@@ -79,5 +81,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ShaderResourceView;
 
     /** Size of the buffer in bytes */
-    unsigned int SizeInBytes;
+    unsigned int SizeInBytes = 0;
+
+    std::string debugName;
 };

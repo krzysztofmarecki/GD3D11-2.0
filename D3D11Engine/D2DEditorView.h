@@ -12,7 +12,6 @@ class SV_NamedSlider;
 class D2DVobSettingsDialog;
 class GVegetationBox;
 struct MeshInfo;
-struct WorldMeshInfo;
 struct VobInfo;
 struct SkeletalVobInfo;
 class zCMaterial;
@@ -84,9 +83,6 @@ protected:
 
     /** Handles vegetation removing */
     void DoVegetationRemove();
-
-    /** Smoothes a mesh */
-    void SmoothMesh( WorldMeshInfo* mesh, bool tesselate = false );
 
     /** Called on xBUTTONDOWN */
     void OnMouseButtonDown( int button );

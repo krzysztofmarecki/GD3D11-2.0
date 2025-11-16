@@ -43,12 +43,19 @@
 #include "win32ClipboardWrapper.h"
 #include "zCSoundSystem.h"
 #include "zCView.h"
+#include "MaskedOcclusionCulling.h"
+#include "OcclusionCulling.h"
+#include "Octree.h"
+
+#pragma comment(lib, "MaskedOcclusionCulling.lib")
 
 // Duration how long the scene will stay wet, in MS
 const DWORD SCENE_WETNESS_DURATION_MS = 30 * 1000;
 
 // Draw ghost from back to front of our camera
 auto CompareGhostDistance = []( std::pair<float, SkeletalVobInfo*>& a, std::pair<float, SkeletalVobInfo*>& b ) -> bool { return a.first < b.first; };
+
+const int SETTINGS_VERSION_CURRENT = 1;
 
 /** Writes this info to a file */
 void MaterialInfo::WriteToFile( const std::string& name ) {
@@ -134,7 +141,6 @@ GothicAPI::GothicAPI() {
     ZeroMemory( BoundTextures, sizeof( BoundTextures ) );
 
     CameraReplacementPtr = nullptr;
-    WrappedWorldMesh = nullptr;
     Ocean = nullptr;
     CurrentCamera = nullptr;
 
@@ -146,7 +152,6 @@ GothicAPI::GothicAPI() {
 
 GothicAPI::~GothicAPI() {
     //ResetWorld(); // Just let it leak for now. // TODO: Do this properly
-    SAFE_DELETE( WrappedWorldMesh );
 }
 
 float GetPrivateProfileFloatA(
@@ -213,9 +218,6 @@ void GothicAPI::OnGameStart() {
 #endif
 
     LoadedWorldInfo = std::make_unique<WorldInfo>();
-    LoadedWorldInfo->HighestVertex = 2;
-    LoadedWorldInfo->LowestVertex = 3;
-    LoadedWorldInfo->MidPoint = XMFLOAT2( 4, 5 );
 
     // Get start directory
     char dir[MAX_PATH];
@@ -267,6 +269,7 @@ void GothicAPI::UpdateTextureMaxSize() {
 
 /** Called to update the world, before rendering */
 void GothicAPI::OnWorldUpdate() {
+    TimerMs( Engine::GAPI->GetRendererState().RendererInfo.Timing.t8 );
 #if BUILD_SPACER
     zCBspBase* rootBsp = oCGame::GetGame()->_zCSession_world->GetBspTree()->GetRootNode();
     BspInfo* root = &BspLeafVobLists[rootBsp];
@@ -525,6 +528,11 @@ void GothicAPI::OnSetWindow( HWND hWnd ) {
 /** Returns the GraphicsState */
 GothicRendererState& GothicAPI::GetRendererState() { return RendererState; }
 
+GothicRendererTiming& GothicAPI::GetTimings()
+{
+    return GetRendererState().RendererInfo.Timing;
+}
+
 
 /** Spawns a vegetationbox at the camera */
 GVegetationBox* GothicAPI::SpawnVegetationBoxAt( const XMFLOAT3& position, const XMFLOAT3& min, const XMFLOAT3& max, float density, const std::string& restrictByTexture ) {
@@ -553,11 +561,9 @@ void GothicAPI::RemoveVegetationBox( GVegetationBox* box ) {
 
 /** Resets the object, like at level load */
 void GothicAPI::ResetWorld() {
-    WorldSections.clear();
+    WorldSections2D.clear();
 
     ResetVobs();
-
-    SAFE_DELETE( WrappedWorldMesh );
 
     // Clear inventory too?
 }
@@ -575,6 +581,9 @@ void GothicAPI::ReloadPlayerVob() {
     OnRemovedVob( player, playerHomeworld );
     OnAddVob( player, playerHomeworld );
 }
+
+extern std::unique_ptr<Octree> g_octree;
+
 /** Resets only the vobs */
 void GothicAPI::ResetVobs() {
     // Clear sections
@@ -595,7 +604,6 @@ void GothicAPI::ResetVobs() {
     ParticleEffectVobs.clear();
     RegisteredVobs.clear();
     BspLeafVobLists.clear();
-    DynamicallyAddedVobs.clear();
     DecalVobs.clear();
     VobsByVisual.clear();
     SkeletalVobMap.clear();
@@ -627,7 +635,6 @@ void GothicAPI::ResetVobs() {
         delete it;
     }
     SkeletalMeshVobs.clear();
-    AnimatedSkeletalVobs.clear();
 
     // Delete light vobs
     for ( auto const& it : VobLightMap ) {
@@ -635,6 +642,207 @@ void GothicAPI::ResetVobs() {
         delete it.second;
     }
     VobLightMap.clear();
+    g_octree.reset();
+}
+
+void CreateOctree( const Section2D_t& worldSections2D ) {
+    __m128 minAABBWorld = _mm_set_ps1( FLT_MAX );
+    __m128 maxAABBWorld = _mm_set_ps1( -FLT_MAX );
+
+    for ( auto const& itx : worldSections2D ) {
+        for ( auto const& ity : itx.second ) {
+            const zTBBox3D sectionAABB = ity.second.BoundingBox;
+            minAABBWorld = _mm_min_ps( minAABBWorld, _mm_set_ps( 1, sectionAABB.Min.z, sectionAABB.Min.y, sectionAABB.Min.x ) );
+            maxAABBWorld = _mm_max_ps( maxAABBWorld, _mm_set_ps( 1, sectionAABB.Max.z, sectionAABB.Max.y, sectionAABB.Max.x ) );
+        }
+    }
+
+    g_octree = std::make_unique<Octree>( minAABBWorld, maxAABBWorld, 4 );
+
+
+    class TriangleGrid {
+    public:
+        TriangleGrid( float sizeX, float sizeY, float sizeZ ) : gridSizeX( sizeX ), gridSizeY(sizeY), gridSizeZ(sizeZ) {};
+
+        void AddTriangle( float3 p0, float3 p1, float3 p2) {
+            const int index_x = roundf( ((p0.x + p1.x + p2.x) / 3.f) / gridSizeX );
+            const int index_y = roundf( ((p0.y + p1.y + p2.y) / 3.f) / gridSizeY );
+            const int index_z = roundf( ((p0.z + p1.z + p2.z) / 3.f) / gridSizeZ );
+
+            triangles[index_x][index_y][index_z].push_back( p0 );
+            triangles[index_x][index_y][index_z].push_back( p1 );
+            triangles[index_x][index_y][index_z].push_back( p2 );
+        }
+
+        const std::unordered_map<int, std::unordered_map<int, std::unordered_map<int, std::vector<float3>>>>& GetTriangles() const { return triangles; }
+    private:
+        float gridSizeX;
+        float gridSizeY;
+        float gridSizeZ;
+        // map instead of vector, because indicies can be negative
+        std::unordered_map<int, std::unordered_map<int, std::unordered_map<int, std::vector<float3>>>> triangles;
+    };
+
+    TriangleGrid triangleGrid(1000, 1000, 1000);
+
+    std::vector<float> area;
+
+    for ( const auto& itx : worldSections2D ) {
+        for ( const auto& ity : itx.second ) {
+            for ( auto const& it : ity.second.WorldMeshes ) {
+                if ( it.first.Info->MaterialType == MaterialInfo::MT_Water ) continue;
+                if ( it.first.Info->MaterialType == MaterialInfo::MT_Portal ) continue;
+                if ( it.first.Info->MaterialType == MaterialInfo::MT_WaterfallFoam ) continue;
+                if ( it.first.Material->GetAlphaFunc() > zMAT_ALPHA_FUNC_NONE &&
+                    it.first.Material->GetAlphaFunc() != zMAT_ALPHA_FUNC_TEST ) continue;
+                zCTexture* aniTex = it.first.Material->GetTexture();
+                bool wasNull = false;
+
+                if ( !aniTex ) continue;
+
+                if ( aniTex->CacheIn( -1 ) == zRES_CACHED_IN ) { // kmarecki: forcing loading texture is crucial to be able to obtain material information
+                    if ( aniTex->HasAlphaChannel() ) {
+                        continue;
+                    }
+                } else {
+                    const char* textureName = it.first.Texture->GetName();
+                    LogError() << "texture" << textureName << " failed to load.This should never happen.Ignoring related meshes from visibily culling";
+                    continue;
+                }
+
+                const MeshInfo* mi = it.second;
+                const int numTriangles = mi->Indices.size() / 3;
+                assert( mi->Indices.size() % 3 == 0 );
+
+                for ( int i = 0; i < numTriangles; i++ ) {
+                    const unsigned index0 = mi->Indices[(i * 3) + 0];
+                    const unsigned index1 = mi->Indices[(i * 3) + 1];
+                    const unsigned index2 = mi->Indices[(i * 3) + 2];
+
+                    const float3 p0 = mi->Vertices[index0].Position;
+                    const float3 p1 = mi->Vertices[index1].Position;
+                    const float3 p2 = mi->Vertices[index2].Position;
+
+                    const float triangleArea = Toolbox::CalculateTriangleArea( p0, p1, p2 );
+
+                    area.push_back( triangleArea ); // uncomment to check area statistics
+
+
+                    if ( triangleArea >= WorldMeshBatch::LOD_SIZE[WorldMeshBatch::LoD::MOST_DETAILED_LOD] )
+                        triangleGrid.AddTriangle( p0, p1, p2 );
+                }
+            }
+        }
+    }
+
+    std::sort( area.begin(), area.end() );
+    for ( unsigned i = 0; i < area.size() - 1; i++ ) {
+        if ( area[i] > area[i + 1] ) {
+            return;
+        }
+    }
+
+    float areaMetrics[10];
+    for ( int i = 0; i < 10; i++ ) {
+        int index = area.size() * (float( i + 1 ) / 10.f);
+        areaMetrics[i] = area[index];
+    }
+
+    [[maybe_unused]] float areaMedian = area[area.size() / 2];
+    int numBatches = 0;
+    int numBatchesGreaterThan1 = 0;
+    int maxBatchSize = 0;
+    int64_t avgBatchSize = 0;
+    int medianBatchSize = 0;
+    std::vector<int> batchSizes;
+    for ( const auto& xes : triangleGrid.GetTriangles() ) {
+        for ( const auto& yes : xes.second ) {
+            for ( const auto& zes : yes.second ) {
+                const std::vector<float3>& notIndexedVertexBufferLoD0Filtered = zes.second;
+                numBatches++;
+                //if ( notIndexedVertexBufferLoD0Filtered.size() > 1 )
+                {
+
+                    numBatchesGreaterThan1++;
+                    maxBatchSize = std::max( maxBatchSize, int( notIndexedVertexBufferLoD0Filtered.size() ) );
+                    batchSizes.push_back( notIndexedVertexBufferLoD0Filtered.size() );
+                    avgBatchSize += notIndexedVertexBufferLoD0Filtered.size();
+                }
+                assert( notIndexedVertexBufferLoD0Filtered.size() > 0 );
+                assert( notIndexedVertexBufferLoD0Filtered.size() % 3 == 0 );
+                
+                g_octree->Add( WorldMeshBatch( notIndexedVertexBufferLoD0Filtered ) );
+
+            }
+        }
+    }
+    avgBatchSize /= numBatchesGreaterThan1;
+    std::sort( batchSizes.begin(), batchSizes.end() );
+    medianBatchSize = batchSizes[batchSizes.size() / 2];
+
+
+
+    // -------------
+    // world meshes:
+
+    for ( const auto& itx : worldSections2D ) {
+        for ( const auto& ity : itx.second ) {
+            for ( auto const& it : ity.second.WorldMeshes ) { 
+
+                const MeshKey meshKey = it.first;
+                MeshInfo* mi = it.second;
+
+                // kmarecki: for now we don't use WorldMeshInfoMaterialInfoCompact
+#if 0
+
+                // kmarecki: I do local section3D cell in section2D instead of all things in order to
+                // don't neddlesly peak memory usage durring loading map (we're prone to OOM due to huge memory fragmentation already).
+                // And we're having both 2D and 3D because I didn't remove it yet.
+                // 
+                // I add things to 2D section cell per triangle, and do exactly the same here, so there is no inefficiencies from doing "localized" 3D section
+                // per 2D cell compared to global 3D section from whole section2D, as final result would be exactly the same
+
+
+                using S3D_vb = std::map<int, std::map<int, std::map<int, std::vector<ExVertexStruct>>>>;
+                S3D_vb worldSection3D;
+
+                const int WORLD_3D_SECTION_SIZE_DIVIDER = 4;
+                for ( int i = 0; i < mi->Indices.size(); i+=3 ) {
+                    const unsigned i0 = mi->Indices[i];
+                    const unsigned i1 = mi->Indices[i+1];
+                    const unsigned i2 = mi->Indices[i+2];
+
+                    const ExVertexStruct v0 = mi->Vertices[i0];
+                    const ExVertexStruct v1 = mi->Vertices[i1];
+                    const ExVertexStruct v2 = mi->Vertices[i2];
+
+                    const __m128 p0 = _mm_set_ps( 1, v0.Position.z, v0.Position.y, v0.Position.x );
+                    const __m128 p1 = _mm_set_ps( 1, v1.Position.z, v1.Position.y, v1.Position.x );
+                    const __m128 p2 = _mm_set_ps( 1, v2.Position.z, v2.Position.y, v2.Position.x );
+                    const __m128 pAVG = _mm_div_ps( _mm_add_ps( p0, _mm_add_ps( p1, p2 ) ), _mm_set_ps1( 3.f ) );
+
+                    const INT3 sectionXYZ = WorldConverter::GetSectionOfPos3D( XMFLOAT3( pAVG.m128_f32 ), WORLD_2D_SECTION_SIZE / WORLD_3D_SECTION_SIZE_DIVIDER );
+
+                    std::vector<ExVertexStruct>& sectionInfoVB = worldSection3D[sectionXYZ.x][sectionXYZ.y][sectionXYZ.z];
+                    sectionInfoVB.push_back( v0 );
+                    sectionInfoVB.push_back( v1 );
+                    sectionInfoVB.push_back( v2 );
+                }
+                int numSections3D = 0;
+                for ( const auto& itx : worldSection3D ) {
+                    for ( const auto& ity : itx.second ) {
+                        for ( const auto& itz : ity.second ) {
+                            numSections3D++;
+                            g_octree->Add( WorldMeshInfoMaterialInfoCompact( itz.second ) );
+                        }
+                    }
+                }
+#endif // #if 0
+
+                g_octree->Add( WorldMeshInfoMaterialInfo(mi, it.first) );
+            }
+        }
+    }
 }
 
 /** Called when the game loaded a new level */
@@ -644,30 +852,23 @@ void GothicAPI::OnGeometryLoaded( zCPolygon** polys, unsigned int numPolygons ) 
     ResetWorld();
     ResetMaterialInfo();
 
-    bool indoorLocation = (LoadedWorldInfo->BspTree->GetBspTreeMode() == zBSP_MODE_INDOOR);
-    std::string worldStr = "system\\GD3D11\\meshes\\WLD_" + LoadedWorldInfo->WorldName + ".obj";
+    const bool indoorLocation = (LoadedWorldInfo->BspTree->GetBspTreeMode() == zBSP_MODE_INDOOR);
     // Convert world to our own format
 #ifdef BUILD_GOTHIC_2_6_fix
-    WorldConverter::ConvertWorldMesh( polys, numPolygons, &WorldSections, LoadedWorldInfo.get(), &WrappedWorldMesh, indoorLocation );
+    WorldConverter::ConvertWorldMesh( polys, numPolygons, &WorldSections2D, LoadedWorldInfo.get(), indoorLocation );
 #else
+    std::string worldStr = "system\\GD3D11\\meshes\\WLD_" + LoadedWorldInfo->WorldName + ".obj";
     if ( Toolbox::FileExists( worldStr ) ) {
-        WorldConverter::LoadWorldMeshFromFile( worldStr, &WorldSections, LoadedWorldInfo.get(), &WrappedWorldMesh );
+        LogError() << "Loading custom world mesh in not supported, because I coudn't find a way to test it. Please report bug to github with repro steps.";
+        std::abort();
+        WorldConverter::LoadWorldMeshFromFile( worldStr, &WorldSections2D, LoadedWorldInfo.get() ); 
         LoadedWorldInfo->CustomWorldLoaded = true;
     } else {
-        WorldConverter::ConvertWorldMesh( polys, numPolygons, &WorldSections, LoadedWorldInfo.get(), &WrappedWorldMesh, indoorLocation );
+        WorldConverter::ConvertWorldMesh( polys, numPolygons, &WorldSections2D, LoadedWorldInfo.get(), indoorLocation );
     }
 #endif
-    LogInfo() << "Done extracting world!";
 
-#if ENABLE_TESSELATION > 0
-    // Apply tesselation
-    for ( auto const& it : LoadedMaterials ) {
-        MaterialInfo* info = GetMaterialInfoFrom( it->GetTexture() );
-        if ( info ) {
-            ApplyTesselationSettingsForAllMeshPartsUsing( info, info->TextureTesselationSettings.buffer.VT_TesselationFactor > 1.0f ? 2 : 1 );
-        }
-    }
-#endif
+    LogInfo() << "Done extracting world!";
 }
 
 /** Called when the game is about to load a new level */
@@ -720,11 +921,50 @@ void GothicAPI::OnWorldLoaded() {
     zCTree<zCVob>* vobTree = oCGame::GetGame()->_zCSession_world->GetGlobalVobTree();
     TraverseVobTree( vobTree );
 
-    // Build instancing cache for the static vobs for each section
-    BuildStaticMeshInstancingCache();
-
     // Build vob info cache for the bsp-leafs
     BuildBspVobMapCache();
+
+    {
+        CreateOctree( WorldSections2D );
+        for ( auto& key_value : VobMap )
+            key_value.second->node = nullptr;
+        for ( auto& key_value : SkeletalVobMap )
+            key_value.second->node = nullptr;
+        for ( auto& key_value : VobLightMap )
+            key_value.second->node = nullptr;
+
+        LogInfo() << "Statistics before Registered vobs:\n";
+        g_octree->PrintStatistics();
+
+        int numNaNs = 0;
+        for ( zCVob* vob : RegisteredVobs ) {
+            const zTBBox3D vobBB = vob->GetBBox();
+
+            if ( std::isnan( vobBB.Min.x ) || std::isnan( vobBB.Min.y ) || std::isnan( vobBB.Min.z ) || std::isnan( vobBB.Max.x ) || std::isnan( vobBB.Max.y ) || std::isnan( vobBB.Max.z ) ) {
+                numNaNs++;
+                continue;
+            }
+            auto itVob = VobMap.find( vob );
+            auto itVobSkeletal = SkeletalVobMap.find( vob );
+            auto itVobLight = VobLightMap.find( static_cast<zCVobLight*>(vob) );
+            if ( itVob != VobMap.end() ) {
+                g_octree->Add( itVob->second );
+            } else if ( itVobSkeletal != SkeletalVobMap.end() ) {
+                g_octree->Add( itVobSkeletal->second );
+            } else if ( itVobLight != VobLightMap.end() ) {
+                g_octree->Add( itVobLight->second );
+            }
+            
+        }
+
+        LogInfo() << "Statistics after Registered vobs:\n";
+        g_octree->PrintStatistics();
+
+        std::vector<int> vecCache = { 0, 0, 0, 0, 0 };
+        g_octree->GetNumVobsAtEachLevel(vecCache);
+
+        LogInfo() << "Number of objects with NaN in position:\t" << numNaNs << "\n";
+    }
 
 #ifdef BUILD_GOTHIC_1_08k
     if ( LoadedWorldInfo->CustomWorldLoaded ) {
@@ -789,6 +1029,12 @@ void GothicAPI::LoadRendererWorldSettings( GothicRendererSettings& s ) {
     if ( !Toolbox::FileExists( ini ) ) {
         return;
     }
+    
+    const int loadedSettingsVersion = GetPrivateProfileIntA( "General", "Version", 0, ini.c_str() );
+    if ( loadedSettingsVersion != SETTINGS_VERSION_CURRENT ) {
+        LogInfo() << "Outdated world settings! Ignoring.";
+        return;
+    }
 
     s.FogHeight = GetPrivateProfileFloatA( "Fog", "Height", s.FogHeight, ini );
     s.FogHeightFalloff = GetPrivateProfileFloatA( "Fog", "HeightFalloff", s.FogHeightFalloff, ini );
@@ -809,7 +1055,7 @@ void GothicAPI::LoadRendererWorldSettings( GothicRendererSettings& s ) {
     if ( !GMPModeActive ) {
         s.VisualFXDrawRadius = GetPrivateProfileFloatA( "General", "VisualFXDrawRadius", s.VisualFXDrawRadius, ini );
         s.OutdoorVobDrawRadius = GetPrivateProfileFloatA( "General", "OutdoorVobDrawRadius", s.OutdoorVobDrawRadius, ini );
-        s.OutdoorSmallVobDrawRadius = GetPrivateProfileFloatA( "General", "OutdoorSmallVobDrawRadius", s.OutdoorSmallVobDrawRadius, ini );
+        s.OutdoorSmallVobAndMobDrawRadius = GetPrivateProfileFloatA( "General", "OutdoorSmallVobAndMobDrawRadius", s.OutdoorSmallVobAndMobDrawRadius, ini );
         s.SectionDrawRadius = GetPrivateProfileFloatA( "General", "SectionDrawRadius", s.SectionDrawRadius, ini );
     }
 
@@ -858,7 +1104,7 @@ void GothicAPI::SaveRendererWorldSettings( const GothicRendererSettings& s ) {
 
     WritePrivateProfileStringA( "General", "VisualFXDrawRadius", std::to_string( s.VisualFXDrawRadius ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "OutdoorVobDrawRadius", std::to_string( s.OutdoorVobDrawRadius ).c_str(), ini.c_str() );
-    WritePrivateProfileStringA( "General", "OutdoorSmallVobDrawRadius", std::to_string( s.OutdoorSmallVobDrawRadius ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "General", "OutdoorSmallVobAndMobDrawRadius", std::to_string( s.OutdoorSmallVobAndMobDrawRadius ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "SectionDrawRadius", std::to_string( s.SectionDrawRadius ).c_str(), ini.c_str() );
 
     WritePrivateProfileStringA( "Atmoshpere", "ReplaceSunDirection", std::to_string( s.ReplaceSunDirection ? TRUE : FALSE ).c_str(), ini.c_str() );
@@ -868,6 +1114,8 @@ void GothicAPI::SaveRendererWorldSettings( const GothicRendererSettings& s ) {
     WritePrivateProfileStringA( "Atmoshpere", "LightDirectionX", std::to_string( aS.LightDirection.x ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Atmoshpere", "LightDirectionY", std::to_string( aS.LightDirection.y ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Atmoshpere", "LightDirectionZ", std::to_string( aS.LightDirection.z ).c_str(), ini.c_str() );
+
+    WritePrivateProfileStringA( "General", "Version", std::to_string( SETTINGS_VERSION_CURRENT ).c_str(), ini.c_str() );
 }
 
 /** Goes through the given zCTree and registers all found vobs */
@@ -905,13 +1153,6 @@ void GothicAPI::TraverseVobTree( zCTree<zCVob>* tree, std::function<void( zCVob*
 /** Returns in which directory we started in */
 const std::string& GothicAPI::GetStartDirectory() {
     return StartDirectory;
-}
-
-/** Builds the static mesh instancing cache */
-void GothicAPI::BuildStaticMeshInstancingCache() {
-    for ( auto const& it : StaticMeshVisuals ) {
-        it.second->StartNewFrame();
-    }
 }
 
 /** Returns if a player is NOT in a dialog with a npc */
@@ -972,64 +1213,16 @@ void GothicAPI::DrawWorldMeshNaive() {
     FrameParticles.clear();
     FrameMeshInstances.clear();
 
-    START_TIMING();
-    Engine::GraphicsEngine->DrawWorldMesh();
-    STOP_TIMING( GothicRendererTiming::TT_WorldMesh );
-
+    {
+        TimerMs timer( Engine::GAPI->GetRendererState().RendererInfo.Timing.DrawWorldMeshMs );
+        START_TIMING();
+        Engine::GraphicsEngine->DrawWorldMesh();
+        STOP_TIMING( GothicRendererTiming::TT_WorldMesh );
+    }
+    
     for ( auto const& vegetationBox : VegetationBoxes ) {
         vegetationBox->RenderVegetation( GetCameraPosition() );
     }
-
-    START_TIMING();
-    if ( RendererState.RendererSettings.DrawSkeletalMeshes ) {
-        // Set up frustum for the camera
-        RendererState.RasterizerState.SetDefault();
-        RendererState.RasterizerState.SetDirty();
-        zCCamera::GetCamera()->Activate();
-
-        for ( const auto& vobInfo : AnimatedSkeletalVobs ) {
-            // Don't render if sleeping and has skeletal meshes available
-            if ( !vobInfo->VisualInfo ) continue;
-
-            float dist;
-            XMStoreFloat( &dist, XMVector3Length( vobInfo->Vob->GetPositionWorldXM() - GetCameraPositionXM() ) );
-            if ( dist > RendererState.RendererSettings.SkeletalMeshDrawRadius )
-                continue; // Skip out of range
-
-            const zTBBox3D bb = vobInfo->Vob->GetBBoxLocal();
-            zCCamera::GetCamera()->SetTransform( zCCamera::ETransformType::TT_WORLD, *vobInfo->Vob->GetWorldMatrixPtr() );
-
-            //Engine::GraphicsEngine->GetLineRenderer()->AddAABBMinMax(bb.Min, bb.Max, XMFLOAT4(1, 1, 1, 1));
-
-            int clipFlags = 15; // No far clip
-            if ( zCCamera::GetCamera()->BBox3DInFrustum( bb, clipFlags ) == ZTCAM_CLIPTYPE_OUT )
-                continue;
-
-            // Indoor?
-            vobInfo->IndoorVob = vobInfo->Vob->IsIndoorVob();
-
-            zCModel* model = static_cast<zCModel*>(vobInfo->Vob->GetVisual());
-            if ( !model )
-                continue; // Gothic fortunately sets this to 0 when it throws the model out of the cache
-
-            // This is important, because gothic only lerps between animation when this distance is set and below ~2000
-            model->SetDistanceToCamera( dist );
-
-            // Schedule for drawing in later stage if this vob is ghost
-            if ( oCNPC* npc = vobInfo->Vob->As<oCNPC>() ) {
-                if ( npc->HasFlag( NPC_FLAG_GHOST ) ) {
-                    GhostSkeletalVobs.emplace_back( dist, vobInfo );
-                    std::push_heap( GhostSkeletalVobs.begin(), GhostSkeletalVobs.end(), CompareGhostDistance );
-                    continue;
-                }
-            }
-
-            DrawSkeletalMeshVob( vobInfo, dist );
-            if( RendererState.RendererSettings.ShowSkeletalVertexNormals )
-                VNSkeletalVobs.emplace_back( vobInfo );
-        }
-    }
-    STOP_TIMING( GothicRendererTiming::TT_SkeletalMeshes );
 
     // Draw vobs in view
     Engine::GraphicsEngine->DrawVOBs();
@@ -1040,14 +1233,18 @@ void GothicAPI::DrawWorldMeshNaive() {
 }
 
 /** Draws particles, in a simple way */
-void GothicAPI::DrawParticlesSimple() {
+void GothicAPI::DrawParticlesSimple( const OcclusionCulling& occlusionCulling ) {
     ParticleFrameData data;
 
     if ( RendererState.RendererSettings.DrawParticleEffects ) {
         std::vector<zCVob*> renderedParticleFXs;
-        zCCamera::GetCamera()->Activate();
-        GetVisibleParticleEffectsList( renderedParticleFXs );
+        {
+            TimerMs timingParticleCulling( Engine::GAPI->GetRendererState().RendererInfo.Timing.t16 );
+            zCCamera::GetCamera()->Activate();
+            GetVisibleParticleEffectsList( occlusionCulling, renderedParticleFXs );
+        }
 
+        TimerMs timingParticleRendering( Engine::GAPI->GetRendererState().RendererInfo.Timing.t17 );
         // now it is save to render
         for ( auto const& it : renderedParticleFXs ) {
             const zCVisual* vis = it->GetVisual();
@@ -1155,7 +1352,7 @@ void GothicAPI::CalcPolyStripMeshes() {
 };
 
 /** Returns a list of visible particle-effects */
-void GothicAPI::GetVisibleParticleEffectsList( std::vector<zCVob*>& pfxList ) {
+void GothicAPI::GetVisibleParticleEffectsList( const OcclusionCulling& occlusionCulling, std::vector<zCVob*>& pfxList ) {
     if ( RendererState.RendererSettings.DrawParticleEffects ) {
         FXMVECTOR camPos = GetCameraPositionXM();
 
@@ -1166,10 +1363,8 @@ void GothicAPI::GetVisibleParticleEffectsList( std::vector<zCVob*>& pfxList ) {
             if ( dist > RendererState.RendererSettings.VisualFXDrawRadius )
                 continue;
 
-            int flags = 15; // Frustum check, no farplane
-            if ( zCCamera::GetCamera()->BBox3DInFrustum( it->GetBBox(), flags ) == ZTCAM_CLIPTYPE_OUT ) {
+            if ( !occlusionCulling.IsVisible<OcclusionCulling::CameraType::MainCamera>( it->GetBBox() ) )
                 continue;
-            }
 
             if ( it->GetVisual() && it->GetShowVisual() ) {
                 pfxList.push_back( it );
@@ -1184,6 +1379,7 @@ static bool DecalSortcmpFunc( const std::pair<zCVob*, float>& a, const std::pair
 
 /** Gets a list of visible decals */
 void GothicAPI::GetVisibleDecalList( std::vector<zCVob*>& decals ) {
+    TimerMs timer( Engine::GAPI->GetRendererState().RendererInfo.Timing.t10 );
     FXMVECTOR camPos = GetCameraPositionXM();
     static std::vector<std::pair<zCVob*, float>> decalDistances; // Static to get around reallocations
 
@@ -1256,8 +1452,11 @@ bool GothicAPI::IsMaterialActive( zCMaterial* mat ) {
     return false;
 }
 
+int g_fakeMoves = 0;
+
 /** Called when a vob moved */
 void GothicAPI::OnVobMoved( zCVob* vob ) {
+    TimerMs( Engine::GAPI->GetRendererState().RendererInfo.Timing.t9, true );
     auto checkMatrix = []( XMMATRIX& a, XMMATRIX& b ) -> bool {
         const uint32_t mask = _mm_movemask_epi8( _mm_packs_epi16(
             _mm_packs_epi32 (
@@ -1270,11 +1469,32 @@ void GothicAPI::OnVobMoved( zCVob* vob ) {
         return (mask == 0xFFFF);
     };
 
+    zCVobLight* vobLight = vob->As< zCVobLight>();
+    //if ( vobLight != nullptr ) {
+        const auto lit = VobLightMap.find( vobLight );
+        
+        if ( lit != VobLightMap.end() )
+        {
+            VobLightInfo* vli = lit->second;
+        
+            if ( g_octree ) // this function can get called before OnWorldLoaded in Gothic 1 and 2
+            {
+                assert( vli->node );
+                vli->node->Remove( vli );
+                vli->node = nullptr;
+                g_octree->Add( vli );
+            }
+            return;
+        }
+
+    //}
+
     auto it = VobMap.find( vob );
     if ( it != VobMap.end() ) {
         VobInfo* vi = it->second;
         if ( checkMatrix( vob->GetWorldMatrixXM(), XMLoadFloat4x4( &vi->WorldMatrix ) ) ) {
             // No actual change
+            g_fakeMoves++;
             return;
         }
 
@@ -1283,18 +1503,34 @@ void GothicAPI::OnVobMoved( zCVob* vob ) {
             MoveVobFromBspToDynamic( vi );
         }
 
+        {
+            assert( vi->node );
+            vi->node->Remove( vi );
+            vi->node = nullptr;
+            g_octree->Add( vi );
+        }
+
         vi->UpdateVobConstantBuffer();
         Engine::GAPI->GetRendererState().RendererInfo.FrameVobUpdates++;
     } else {
         auto sit = SkeletalVobMap.find( vob );
         if ( sit != SkeletalVobMap.end() ) {
             SkeletalVobInfo* vi = sit->second;
-            if ( vi->ParentBSPNodes.empty() || checkMatrix( vob->GetWorldMatrixXM(), XMLoadFloat4x4( &vi->WorldMatrix ) ) ) {
+            if ( checkMatrix( vob->GetWorldMatrixXM(), XMLoadFloat4x4( &vi->WorldMatrix ) ) ) {
                 // No actual change
+                g_fakeMoves++;
                 return;
             }
-            // This is a mob, remove it from the bsp-cache and add to dynamic list
-            MoveVobFromBspToDynamic( vi );
+
+            // This is a mob, remove it from the bsp-cache
+            RemoveVobFromBsp( vi );
+
+            if ( g_octree ) {
+                assert( vi->node );
+                vi->node->Remove( vi );
+                vi->node = nullptr;
+                g_octree->Add( vi );
+            }
         }
     }
 }
@@ -1468,6 +1704,7 @@ void GothicAPI::LeaveResourceCriticalSection() {
 /** Called when a VOB got removed from the world */
 void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world ) {
     //LogInfo() << "Removing vob: " << vob;
+    TimerMs timer( Engine::GAPI->GetRendererState().RendererInfo.Timing.t6, true );
     Engine::GraphicsEngine->OnVobRemovedFromWorld( vob );
 
     auto it = RegisteredVobs.find( vob );
@@ -1475,6 +1712,8 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world ) {
         // Not registered
         return;
     }
+
+    
 
     RegisteredVobs.erase( it );
 
@@ -1506,8 +1745,19 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world ) {
             return; // *should* be already deleted from the inventory here. But watch out for dem leaks, dragons be here!
     }
 
-    VobInfo* vi = VobMap[vob];
-    SkeletalVobInfo* svi = SkeletalVobMap[vob];
+    auto itVi  = VobMap.find(vob);
+    auto itSvi = SkeletalVobMap.find(vob);
+    auto itVli = VobLightMap.find(static_cast<zCVobLight*>(vob));
+
+    VobInfo* vi          = itVi  != VobMap.end()         ? itVi->second  : nullptr;
+    SkeletalVobInfo* svi = itSvi != SkeletalVobMap.end() ? itSvi->second : nullptr;
+    VobLightInfo* li     = itVli != VobLightMap.end()    ? itVli->second : nullptr;
+
+    if ( g_octree ) {
+        if ( vi ) vi->node->Remove( vi );
+        else if ( svi && svi->node ) svi->node->Remove( svi );
+        else if ( li ) li->node->Remove( li );
+    }
 
     // Tell all dynamic lights that we removed a vob they could have cached
     for ( auto& vlit : VobLightMap ) {
@@ -1518,7 +1768,6 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world ) {
             vlit.second->LightShadowBuffers->OnVobRemovedFromWorld( svi );
     }
 
-    VobLightInfo* li = VobLightMap[static_cast<zCVobLight*>(vob)];
 
     // Erase it from the particle-effect list
     auto pit = std::find( ParticleEffectVobs.begin(), ParticleEffectVobs.end(), vob );
@@ -1616,22 +1865,7 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world ) {
             break;
         }
     }
-
-    for ( auto& vit = AnimatedSkeletalVobs.begin(); vit != AnimatedSkeletalVobs.end(); ++vit ) {
-        if ( (*vit)->Vob == vob ) {
-            //SkeletalVobInfo* vi = *it;
-            AnimatedSkeletalVobs.erase( vit );
-            break;
-        }
-    }
-
-    // Erase it from dynamically loaded vobs
-    for ( auto& vit = DynamicallyAddedVobs.begin(); vit != DynamicallyAddedVobs.end(); ++vit ) {
-        if ( (*vit)->Vob == vob ) {
-            DynamicallyAddedVobs.erase( vit );
-            break;
-        }
-    }
+    
 
     // Erase it from vob-map
     auto vit = VobMap.find( vob );
@@ -1654,6 +1888,7 @@ void GothicAPI::OnSetVisual( zCVob* vob ) {
     if ( !oCGame::GetGame() || !oCGame::GetGame()->_zCSession_world || !vob->GetHomeWorld() )
         return;
 
+
     // Add the vob to the set
     if ( RegisteredVobs.find( vob ) != RegisteredVobs.end() ) {
         for ( auto const& it : SkeletalMeshVobs ) {
@@ -1669,7 +1904,49 @@ void GothicAPI::OnSetVisual( zCVob* vob ) {
 }
 
 /** Called when a VOB got added to the BSP-Tree */
-void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
+void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world, bool light ) {
+    TimerMs timer( Engine::GAPI->GetRendererState().RendererInfo.Timing.t7, true );
+
+    if ( light ) {
+        // Add the vob to the set
+        if ( RegisteredVobs.find( vob ) != RegisteredVobs.end() ) {
+            // Already got that
+            return;
+        }
+        RegisteredVobs.insert( vob );
+
+        zCVobLight* vobLight = static_cast<zCVobLight*>(vob);
+        auto vit = VobLightMap.find( vobLight );
+        if ( vit == VobLightMap.end() ) {
+            bool PFXVobLight = false;
+            if ( zCVob* parent = vob->GetVobParent() ) {
+                if ( parent->As<oCVisualFX>() ) {
+                    PFXVobLight = true;
+                }
+            }
+
+            // Add if not. This light must have been added during gameplay
+            VobLightInfo* vi = new VobLightInfo;
+            vi->Vob = vobLight;
+            vi->IsPFXVobLight = PFXVobLight;
+            vi->UpdateShadows = !PFXVobLight;
+            vit = VobLightMap.emplace( vobLight, vi ).first;
+
+            if ( g_octree ) {
+                g_octree->Add( vi );
+            }
+
+            // Create shadow-buffers for these lights since it was dynamically added to the world
+            if ( !vi->IsPFXVobLight && RendererState.RendererSettings.EnablePointlightShadows >= GothicRendererSettings::PLS_STATIC_ONLY )
+                Engine::GraphicsEngine->CreateShadowedPointLight( &vi->LightShadowBuffers, vi, true ); // Also flag as dynamic
+        }
+        else {
+            LogInfo() << "Vob found on add\n";
+        }
+        return;
+    }
+
+
     if ( !vob->GetVisual() ) return; // Don't need it if we can't render it
 #ifdef BUILD_SPACER
     if ( strncmp( vob->GetVisual()->GetObjectName(), "INVISIBLE_", strlen( "INVISIBLE_" ) ) == 0 )
@@ -1738,18 +2015,17 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
             // Check for mainworld
             if ( world == oCGame::GetGame()->_zCSession_world ) {
                 VobMap[vob] = vi;
+                
+                if ( g_octree ) {
+                    g_octree->Add( vi );
+                }
 
-                vi->VobSection = &WorldSections[section.x][section.y];
+                vi->VobSection = &WorldSections2D[section.x][section.y];
                 vi->VobSection->Vobs.push_back( vi );
 
                 // Create this constantbuffer only for non-inventory vobs because it would be recreated for each vob every frame
                 Engine::GraphicsEngine->CreateConstantBuffer( &vi->VobConstantBuffer, nullptr, sizeof( VS_ExConstantBuffer_PerInstance ) );
                 vi->UpdateVobConstantBuffer();
-
-                if ( !BspLeafVobLists.empty() ) { // Check if this is the initial loading
-                    // It's not, chose this as a dynamically added vob
-                    DynamicallyAddedVobs.push_back( vi );
-                }
             } else {
                 // Must be inventory
                 Inventory->OnAddVob( vi, world );
@@ -1797,11 +2073,9 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
             if ( world == oCGame::GetGame()->_zCSession_world ) {
                 SkeletalMeshVobs.push_back( vi );
                 SkeletalVobMap[vob] = vi;
-
-                // If this can be animated, put it into another map as well
-                if ( !BspLeafVobLists.empty() ) // Check if this is the initial loading
-                {
-                    AnimatedSkeletalVobs.push_back( vi );
+                
+                if ( g_octree ) {
+                    g_octree->Add( vi );
                 }
             }
             break;
@@ -2420,14 +2694,9 @@ void GothicAPI::ResetViewTransform() {
     XMStoreFloat4x4( &RendererState.TransformState.TransformView, XMMatrixTranspose( XMMatrixIdentity() ) );
 }
 
-/** Returns the wrapped world mesh */
-MeshInfo* GothicAPI::GetWrappedWorldMesh() {
-    return WrappedWorldMesh;
-}
-
 /** Returns the loaded sections */
 std::map<int, std::map<int, WorldMeshSectionInfo>>& GothicAPI::GetWorldSections() {
-    return WorldSections;
+    return WorldSections2D;
 }
 
 static bool TraceWorldMeshBoxCmp( const std::pair<WorldMeshSectionInfo*, float>& a, const std::pair<WorldMeshSectionInfo*, float>& b ) {
@@ -2550,7 +2819,7 @@ bool GothicAPI::TraceWorldMesh( const XMFLOAT3& origin, const XMFLOAT3& dir, XMF
     std::list<std::pair<WorldMeshSectionInfo*, float>> hitSections;
 
     // Trace bounding-boxes first
-    for ( auto&& itx : WorldSections ) {
+    for ( auto&& itx : WorldSections2D ) {
         for ( auto&& ity : itx.second ) {
             WorldMeshSectionInfo& section = ity.second;
 
@@ -2559,7 +2828,7 @@ bool GothicAPI::TraceWorldMesh( const XMFLOAT3& origin, const XMFLOAT3& dir, XMF
 
             float t = 0;
             if ( Toolbox::PositionInsideBox( origin, section.BoundingBox.Min, section.BoundingBox.Max ) || Toolbox::IntersectBox( section.BoundingBox.Min, section.BoundingBox.Max, origin, dir, t ) ) {
-                if ( t < maxSections * WORLD_SECTION_SIZE )
+                if ( t < maxSections * WORLD_2D_SECTION_SIZE )
                     hitSections.push_back( std::make_pair( &section, t ) );
             }
         }
@@ -2569,7 +2838,7 @@ bool GothicAPI::TraceWorldMesh( const XMFLOAT3& origin, const XMFLOAT3& dir, XMF
 
     int numProcessed = 0;
     for ( auto const& bit : hitSections ) {
-        for ( std::map<MeshKey, WorldMeshInfo*>::iterator it = bit.first->WorldMeshes.begin(); it != bit.first->WorldMeshes.end(); ++it ) {
+        for ( std::map<MeshKey, MeshInfo*>::iterator it = bit.first->WorldMeshes.begin(); it != bit.first->WorldMeshes.end(); ++it ) {
             float u, v, t;
 
             for ( unsigned int i = 0; i < it->second->Indices.size(); i += 3 ) {
@@ -2702,7 +2971,8 @@ XMFLOAT4X4& GothicAPI::GetProjectionMatrix() {
     }
 
     // Reverse depth buffer
-    float NearZ = RendererState.RendererSettings.SectionDrawRadius * WORLD_SECTION_SIZE;
+    // sync with GetRealNearPlane
+    float NearZ = RendererState.RendererSettings.SectionDrawRadius * WORLD_2D_SECTION_SIZE;
     float FarZ = 1.0f;
     float zRange = FarZ / (FarZ - NearZ);
     RendererState.TransformState.TransformProj._33 = zRange;
@@ -2973,115 +3243,8 @@ void GothicAPI::DebugDrawBSPTree() {
     DebugDrawTreeNode( root, root->BBox3D );
 }
 
-/** Collects vobs using gothics BSP-Tree */
-void GothicAPI::CollectVisibleVobs( std::vector<VobInfo*>& vobs, std::vector<VobLightInfo*>& lights, std::vector<SkeletalVobInfo*>& mobs ) {
-    zCBspTree* tree = LoadedWorldInfo->BspTree;
-
-    zCBspBase* rootBsp = tree->GetRootNode();
-    BspInfo* root = &BspLeafVobLists[rootBsp];
-    if ( zCCamera::GetCamera() ) {
-        zCCamera::GetCamera()->Activate();
-    }
-
-    // Recursively go through the tree and draw all nodes
-    CollectVisibleVobsHelper( root, root->OriginalNode->BBox3D, 63, vobs, lights, mobs );
-
-    FXMVECTOR camPos = GetCameraPositionXM();
-    const float vobIndoorDist = Engine::GAPI->GetRendererState().RendererSettings.IndoorVobDrawRadius;
-    const float vobOutdoorDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorVobDrawRadius;
-    const float vobOutdoorSmallDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius;
-    const float vobSmallSize = Engine::GAPI->GetRendererState().RendererSettings.SmallVobSize;
-
-    std::list<VobInfo*> removeList; // TODO: This should not be needed!
-    
-    // Add visible dynamically added vobs
-    if ( Engine::GAPI->GetRendererState().RendererSettings.DrawVOBs ) {
-        float dist;
-        for ( VobInfo* it : DynamicallyAddedVobs ) {
-            // Get distance to this vob
-            XMStoreFloat( &dist, XMVector3Length( camPos - it->Vob->GetPositionWorldXM() ) );
-            // Draw, if in range
-            if ( it->VisualInfo && ((dist < vobIndoorDist && it->IsIndoorVob) || (dist < vobOutdoorSmallDist && it->VisualInfo->MeshSize < vobSmallSize) || (dist < vobOutdoorDist)) ) {
-#ifdef BUILD_GOTHIC_1_08k
-                // TODO: This is sometimes nullptr, suggesting that the Vob is invalid. Why does this happen?
-                if ( !it->VobConstantBuffer ) {
-                    removeList.push_back( it );
-                    continue;
-                }
-#endif
-                if ( !it->Vob->GetShowVisual() ) {
-                    continue;
-                }
-
-                VobInstanceInfo vii;
-                vii.world = it->WorldMatrix;
-                vii.color = it->GroundColor;
-
-                reinterpret_cast<MeshVisualInfo*>(it->VisualInfo)->Instances.push_back( vii );
-
-                vobs.push_back( it );
-                it->VisibleInRenderPass = true;
-            }
-        }
-    }
-
-#ifdef BUILD_GOTHIC_1_08k
-    // TODO: See above for info on this
-    for ( VobInfo* vi : removeList ) {
-        RegisteredVobs.insert( vi->Vob ); // This vob isn't in this set anymore, but still in DynamicallyAddedVobs??
-        OnRemovedVob( vi->Vob, oCGame::GetGame()->_zCSession_world );
-    }
-#endif
-}
-
-/** Collects visible sections from the current camera perspective */
-void GothicAPI::CollectVisibleSections( std::vector<WorldMeshSectionInfo*>& sections ) {
-    const XMFLOAT3 camPos = Engine::GAPI->GetCameraPosition();
-    const INT2 camSection = WorldConverter::GetSectionOfPos( camPos );
-
-    if ( Engine::GAPI->GetRendererState().RendererSettings.DrawSectionIntersections ) {
-        extern const float WORLD_SECTION_SIZE;
-        const float sectionViewDist = Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius * WORLD_SECTION_SIZE;
-        for ( auto& itx : WorldSections ) {
-            for ( auto& ity : itx.second ) {
-                WorldMeshSectionInfo& section = ity.second;
-
-                float dist = Toolbox::ComputePointAABBDistance( camPos, section.BoundingBox.Min, section.BoundingBox.Max );
-                if ( dist < sectionViewDist ) {
-                    int flags = 15; // Frustum check, no farplane
-                    if ( zCCamera::GetCamera()->BBox3DInFrustum( section.BoundingBox, flags ) == ZTCAM_CLIPTYPE_OUT )
-                        continue;
-
-                    sections.push_back( &section );
-                }
-            }
-        }
-    } else {
-        // run through every section and check for range and frustum
-        const int sectionViewDist = Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius;
-        for ( auto& itx : WorldSections ) {
-            if ( abs( itx.first - camSection.x ) >= sectionViewDist ) {
-                continue;
-            }
-
-            for ( auto& ity : itx.second ) {
-                WorldMeshSectionInfo& section = ity.second;
-
-                // Simple range-check
-                if ( abs( ity.first - camSection.y ) < sectionViewDist ) {
-                    int flags = 15; // Frustum check, no farplane
-                    if ( zCCamera::GetCamera()->BBox3DInFrustum( section.BoundingBox, flags ) == ZTCAM_CLIPTYPE_OUT )
-                        continue;
-
-                    sections.push_back( &section );
-                }
-            }
-        }
-    }
-}
-
-/** Moves the given vob from a BSP-Node to the dynamic vob list */
-void GothicAPI::MoveVobFromBspToDynamic( SkeletalVobInfo* vob ) {
+/** Removes the given vob from a BSP-Node*/
+void GothicAPI::RemoveVobFromBsp( SkeletalVobInfo* vob ) {
     auto& parentBspNodes = vob->ParentBSPNodes;
     for ( auto const& node : parentBspNodes ) {
         // Remove from possible lists
@@ -3095,8 +3258,6 @@ void GothicAPI::MoveVobFromBspToDynamic( SkeletalVobInfo* vob ) {
     }
 
     parentBspNodes.clear();
-
-    AnimatedSkeletalVobs.push_back( vob );
 }
 
 /** Moves the given vob from a BSP-Node to the dynamic vob list */
@@ -3131,272 +3292,6 @@ void GothicAPI::MoveVobFromBspToDynamic( VobInfo* vob ) {
         }
     }
     vob->ParentBSPNodes.clear();
-
-    // Add to dynamic vob list
-    DynamicallyAddedVobs.push_back( vob );
-}
-
-std::vector<VobInfo*>::iterator GothicAPI::MoveVobFromBspToDynamic( VobInfo* vob, std::vector<VobInfo*>* source ) {
-    std::vector<VobInfo*>::iterator itn = source->end();
-    std::vector<VobInfo*>::iterator itc;
-
-    // Remove from all nodes
-    for ( size_t i = 0; i < vob->ParentBSPNodes.size(); i++ ) {
-        BspInfo* node = vob->ParentBSPNodes[i];
-
-        // Remove from possible lists
-        for ( auto it = node->IndoorVobs.begin(); it != node->IndoorVobs.end(); ++it ) {
-            if ( (*it) == vob ) {
-                itc = node->IndoorVobs.erase( it );
-                break;
-            }
-        }
-
-        if ( &node->IndoorVobs == source )
-            itn = itc;
-
-        for ( auto it = node->SmallVobs.begin(); it != node->SmallVobs.end(); ++it ) {
-            if ( (*it) == vob ) {
-                itc = node->SmallVobs.erase( it );
-                break;
-            }
-        }
-
-        if ( &node->SmallVobs == source )
-            itn = itc;
-
-        for ( auto it = node->Vobs.begin(); it != node->Vobs.end(); ++it ) {
-            if ( (*it) == vob ) {
-                itc = node->Vobs.erase( it );
-                break;
-            }
-        }
-
-        if ( &node->Vobs == source )
-            itn = itc;
-    }
-
-    // Add to dynamic vob list
-    DynamicallyAddedVobs.push_back( vob );
-
-    return itn;
-}
-
-static void CVVH_AddNotDrawnVobToList( std::vector<VobInfo*>& target, std::vector<VobInfo*>& source, float dist ) {
-    std::vector<VobInfo*> remVobs;
-
-    for ( auto const& it : source ) {
-        if ( !it->VisibleInRenderPass ) {
-            float vd;
-            XMStoreFloat( &vd, XMVector3Length( Engine::GAPI->GetCameraPositionXM() - XMLoadFloat3( &it->LastRenderPosition ) ) );
-            if ( vd < dist && it->Vob->GetShowVisual() ) {
-                VobInstanceInfo vii;
-                vii.world = it->WorldMatrix;
-                vii.color = it->GroundColor;
-
-                reinterpret_cast<MeshVisualInfo*>(it->VisualInfo)->Instances.push_back( vii );
-                target.push_back( it );
-                it->VisibleInRenderPass = true;
-            }
-        }
-    }
-}
-
-static void CVVH_AddNotDrawnVobToList( std::vector<VobLightInfo*>& target, std::vector<VobLightInfo*>& source, float dist ) {
-    float veclength;
-    for ( auto const& it : source ) {
-        if ( !it->VisibleInRenderPass ) {
-            XMStoreFloat( &veclength, XMVector3Length( Engine::GAPI->GetCameraPositionXM() - it->Vob->GetPositionWorldXM() ) );
-            if ( veclength - it->Vob->GetLightRange() < dist ) {
-                target.push_back( it );
-                it->VisibleInRenderPass = true;
-            }
-        }
-    }
-}
-
-static void CVVH_AddNotDrawnVobToList( std::vector<SkeletalVobInfo*>& target, std::vector<SkeletalVobInfo*>& source, float dist ) {
-    float vd;
-    for ( auto const& it : source ) {
-        if ( !it->VisibleInRenderPass ) {
-            XMStoreFloat( &vd, XMVector3Length( Engine::GAPI->GetCameraPositionXM() - it->Vob->GetPositionWorldXM() ) );
-            if ( vd < dist && it->Vob->GetShowVisual() ) {
-                target.push_back( it );
-                it->VisibleInRenderPass = true;
-            }
-        }
-    }
-}
-
-/** Recursive helper function to draw collect the vobs */
-void GothicAPI::CollectVisibleVobsHelper( BspInfo* base, zTBBox3D boxCell, int clipFlags, std::vector<VobInfo*>& vobs, std::vector<VobLightInfo*>& lights, std::vector<SkeletalVobInfo*>& mobs ) {
-    const float vobIndoorDist = Engine::GAPI->GetRendererState().RendererSettings.IndoorVobDrawRadius;
-    const float vobOutdoorDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorVobDrawRadius;
-    const float vobOutdoorSmallDist = Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius;
-    const float vobSmallSize = Engine::GAPI->GetRendererState().RendererSettings.SmallVobSize;
-    const float visualFXDrawRadius = Engine::GAPI->GetRendererState().RendererSettings.VisualFXDrawRadius;
-    const XMFLOAT3 camPos = Engine::GAPI->GetCameraPosition();
-
-    while ( base->OriginalNode ) {
-        // Check for occlusion-culling
-        if ( Engine::GAPI->GetRendererState().RendererSettings.EnableOcclusionCulling && !base->OcclusionInfo.VisibleLastFrame ) {
-            return;
-        }
-
-        if ( clipFlags > 0 ) {
-            float yMaxWorld = Engine::GAPI->GetLoadedWorldInfo()->BspTree->GetRootNode()->BBox3D.Max.y;
-
-            zTBBox3D nodeBox = base->OriginalNode->BBox3D;
-            float nodeYMax = std::min( yMaxWorld, camPos.y );
-            nodeYMax = std::max( nodeYMax, base->OriginalNode->BBox3D.Max.y );
-            nodeBox.Max.y = nodeYMax;
-
-            float dist = Toolbox::ComputePointAABBDistance( camPos, base->OriginalNode->BBox3D.Min, base->OriginalNode->BBox3D.Max );
-            if ( dist < vobOutdoorDist ) {
-                zTCam_ClipType nodeClip;
-                if ( !Engine::GAPI->GetRendererState().RendererSettings.EnableOcclusionCulling ) {
-                    nodeClip = zCCamera::GetCamera()->BBox3DInFrustum( nodeBox, clipFlags );
-                } else {
-                    nodeClip = static_cast<zTCam_ClipType>(base->OcclusionInfo.LastCameraClipType); // If we are using occlusion-clipping, this test has already been done
-                }
-
-                if ( nodeClip == ZTCAM_CLIPTYPE_OUT ) {
-                    return; // Nothig to see here. Discard this node and the subtree}
-                }
-            } else {
-                // Too far
-                return;
-            }
-        }
-
-        if ( base->OriginalNode->IsLeaf() ) {
-            // Check if this leaf is inside the frustum
-            bool insideFrustum = true;
-
-            zCBspLeaf* leaf = static_cast<zCBspLeaf*>(base->OriginalNode);
-            std::vector<VobInfo*>& listA = base->IndoorVobs;
-            std::vector<VobInfo*>& listB = base->SmallVobs;
-            std::vector<VobInfo*>& listC = base->Vobs;
-            std::vector<SkeletalVobInfo*>& listD = base->Mobs;
-
-            // Concat the lists
-            const float dist = Toolbox::ComputePointAABBDistance( camPos, base->OriginalNode->BBox3D.Min, base->OriginalNode->BBox3D.Max );
-            // float dist = XMVector3Length(XMLoadFloat3(&base->BBox3D.Min) - XMLoadFloat3(&camPos));
-
-            if ( insideFrustum ) {
-                if ( Engine::GAPI->GetRendererState().RendererSettings.DrawVOBs ) {
-                    if ( dist < vobIndoorDist ) {
-                        CVVH_AddNotDrawnVobToList( vobs, listA, vobIndoorDist );
-                    }
-
-                    if ( dist < vobOutdoorSmallDist ) {
-                        CVVH_AddNotDrawnVobToList( vobs, listB, vobOutdoorSmallDist );
-                    }
-                }
-
-                if ( dist < vobOutdoorDist ) {
-                    if ( Engine::GAPI->GetRendererState().RendererSettings.DrawVOBs ) {
-                        CVVH_AddNotDrawnVobToList( vobs, listC, vobOutdoorDist );
-                    }
-                }
-
-                if ( Engine::GAPI->GetRendererState().RendererSettings.DrawMobs && dist < vobOutdoorSmallDist ) {
-                    CVVH_AddNotDrawnVobToList( mobs, listD, vobOutdoorDist );
-                }
-
-                if ( RendererState.RendererSettings.EnableDynamicLighting && dist < visualFXDrawRadius ) {
-                    // Add dynamic lights
-                    float minDynamicUpdateLightRange = Engine::GAPI->GetRendererState().RendererSettings.MinLightShadowUpdateRange;
-                    XMVECTOR playerPosition = Engine::GAPI->GetPlayerVob() != nullptr ? Engine::GAPI->GetPlayerVob()->GetPositionWorldXM() : XMVectorSet( FLT_MAX, FLT_MAX, FLT_MAX, 0 );
-                    FXMVECTOR cameraPosition = Engine::GAPI->GetCameraPositionXM();
-
-                    // Take cameraposition if we are freelooking
-                    if ( zCCamera::IsFreeLookActive() ) {
-                        playerPosition = cameraPosition;
-                    }
-
-                    for ( int i = 0; i < leaf->LightVobList.NumInArray; i++ ) {
-                        zCVobLight* vob = leaf->LightVobList.Array[i];
-
-                        float lightCameraDist;
-                        XMStoreFloat( &lightCameraDist, XMVector3Length( cameraPosition - vob->GetPositionWorldXM() ) );
-                        if ( lightCameraDist + vob->GetLightRange() < visualFXDrawRadius ) {
-                            // Check if we already have this light
-                            auto vit = VobLightMap.find( vob );
-                            if ( vit == VobLightMap.end() ) {
-                                bool PFXVobLight = false;
-                                if ( zCVob* parent = vob->GetVobParent() ) {
-                                    if ( parent->As<oCVisualFX>() ) {
-                                        PFXVobLight = true;
-                                    }
-                                }
-
-                                // Add if not. This light must have been added during gameplay
-                                VobLightInfo* vi = new VobLightInfo;
-                                vi->Vob = vob;
-                                vi->IsPFXVobLight = PFXVobLight;
-                                vi->UpdateShadows = !PFXVobLight;
-                                vit = VobLightMap.emplace( vob, vi ).first;
-
-                                // Create shadow-buffers for these lights since it was dynamically added to the world
-                                if ( !vi->IsPFXVobLight && RendererState.RendererSettings.EnablePointlightShadows >= GothicRendererSettings::PLS_STATIC_ONLY )
-                                    Engine::GraphicsEngine->CreateShadowedPointLight( &vi->LightShadowBuffers, vi, true ); // Also flag as dynamic
-                            }
-
-                            VobLightInfo* vi = vit->second;
-                            if ( !vi->VisibleInRenderPass && vob->IsEnabled() /*&& vob->GetShowVisual()*/ ) {
-                                vi->VisibleInRenderPass = true;
-
-                                // Update the lights shadows if: Light is dynamic or full shadow-updates are set
-                                if ( !vi->IsPFXVobLight ) {
-                                    if ( RendererState.RendererSettings.EnablePointlightShadows >= GothicRendererSettings::PLS_FULL
-                                        || (RendererState.RendererSettings.EnablePointlightShadows >= GothicRendererSettings::PLS_UPDATE_DYNAMIC && !vob->IsStatic()) ) {
-                                        // Now check for distances, etc
-                                        float lightPlayerDist;
-                                        XMStoreFloat( &lightPlayerDist, XMVector3Length( playerPosition - vob->GetPositionWorldXM() ) );
-                                        if ( vob->GetLightRange() > minDynamicUpdateLightRange && lightPlayerDist < vob->GetLightRange() * 1.5f )
-                                            vi->UpdateShadows = true;
-                                    }
-                                }
-
-                                // Render it
-                                lights.push_back( vi );
-                            }
-                        }
-                    }
-                }
-            }
-            return;
-        } else {
-            zCBspNode* node = static_cast<zCBspNode*>(base->OriginalNode);
-
-            int	planeAxis = node->PlaneSignbits;
-
-            boxCell.Min.y = node->BBox3D.Min.y;
-            boxCell.Max.y = node->BBox3D.Min.y;
-
-            zTBBox3D tmpbox = boxCell;
-            float plane_normal;
-            XMStoreFloat( &plane_normal, XMVector3Dot( XMLoadFloat3( &node->Plane.Normal ), GetCameraPositionXM() ) );
-            if ( plane_normal > node->Plane.Distance ) {
-                if ( node->Front ) {
-                    reinterpret_cast<float*>(&tmpbox.Min)[planeAxis] = node->Plane.Distance;
-                    CollectVisibleVobsHelper( base->Front, tmpbox, clipFlags, vobs, lights, mobs );
-                }
-
-                reinterpret_cast<float*>(&boxCell.Max)[planeAxis] = node->Plane.Distance;
-                base = base->Back;
-            } else {
-                if ( node->Back ) {
-                    reinterpret_cast<float*>(&tmpbox.Max)[planeAxis] = node->Plane.Distance;
-                    CollectVisibleVobsHelper( base->Back, tmpbox, clipFlags, vobs, lights, mobs );
-                }
-
-                reinterpret_cast<float*>(&boxCell.Min)[planeAxis] = node->Plane.Distance;
-                base = base->Front;
-            }
-        }
-    }
 }
 
 /** Helper function for going through the bsp-tree */
@@ -3465,6 +3360,7 @@ void GothicAPI::BuildBspVobMapCacheHelper( zCBspBase* base ) {
 
         for ( int i = 0; i < leaf->LightVobList.NumInArray; i++ ) {
             zCVobLight* vob = leaf->LightVobList.Array[i];
+            assert( !vob->GetVisual() );
 
             // Add the light to the map if not already done
             auto vit = VobLightMap.find( vob );
@@ -3472,6 +3368,7 @@ void GothicAPI::BuildBspVobMapCacheHelper( zCBspBase* base ) {
                 VobLightInfo* vi = new VobLightInfo;
                 vi->Vob = vob;
                 VobLightMap[vob] = vi;
+                RegisteredVobs.insert( vob );
 
                 float minDynamicUpdateLightRange = Engine::GAPI->GetRendererState().RendererSettings.MinLightShadowUpdateRange;
                 if ( RendererState.RendererSettings.EnablePointlightShadows >= GothicRendererSettings::PLS_STATIC_ONLY
@@ -3629,11 +3526,6 @@ std::list<SkeletalVobInfo*>& GothicAPI::GetSkeletalMeshVobs() {
     return SkeletalMeshVobs;
 }
 
-/** Returns the loaded skeletal mesh vobs */
-std::list<SkeletalVobInfo*>& GothicAPI::GetAnimatedSkeletalMeshVobs() {
-    return AnimatedSkeletalVobs;
-}
-
 /** Returns a texture from the given surface */
 zCTexture* GothicAPI::GetTextureBySurface( MyDirectDrawSurface7* surface ) {
     for ( auto const& it : LoadedMaterials ) {
@@ -3744,7 +3636,7 @@ void GothicAPI::ApplySuppressedSectionTextures() {
         WorldMeshSectionInfo* section = it.first;
 
         // Look into each mesh of this section and find the texture
-        for ( std::map<MeshKey, WorldMeshInfo*>::iterator mit = section->WorldMeshes.begin(); mit != section->WorldMeshes.end(); mit++ ) {
+        for ( std::map<MeshKey, MeshInfo*>::iterator mit = section->WorldMeshes.begin(); mit != section->WorldMeshes.end(); mit++ ) {
             for ( unsigned int i = 0; i < it.second.size(); i++ ) {
                 // Is this the texture we are looking for?
                 if ( (*mit).first.Material && (*mit).first.Material->GetTexture() && (*mit).first.Material->GetTexture()->GetNameWithoutExt() == it.second[i] ) {
@@ -3870,7 +3762,7 @@ XRESULT GothicAPI::LoadSuppressedTextures( const std::string& file ) {
             }
 
             // Add to map
-            SuppressedTexturesBySection[&WorldSections[coords.x][coords.y]].push_back( std::string( name ) );
+            SuppressedTexturesBySection[&WorldSections2D[coords.x][coords.y]].push_back( std::string( name ) );
         }
     }
 
@@ -3962,7 +3854,6 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
     WritePrivateProfileStringA( "General", "MultiThreadResourceManager", std::to_string( s.MTResoureceManager ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "CompressBackBuffer", std::to_string( s.CompressBackBuffer ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "AnimateStaticVobs", std::to_string( s.AnimateStaticVobs ? TRUE : FALSE ).c_str(), ini.c_str() );
-    WritePrivateProfileStringA( "General", "DrawWorldSectionIntersections", std::to_string( s.DrawSectionIntersections ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "SunLightStrength", std::to_string( s.SunLightStrength ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "DrawG1ForestPortals", std::to_string( s.DrawG1ForestPortals ? TRUE : FALSE ).c_str(), ini.c_str() );
 
@@ -4024,6 +3915,8 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
 
     WritePrivateProfileStringA( "FontRendering", "Enable", std::to_string( s.EnableCustomFontRendering ? TRUE : FALSE ).c_str(), ini.c_str() );
 
+    WritePrivateProfileStringA( "General", "Version", std::to_string( SETTINGS_VERSION_CURRENT ).c_str(), ini.c_str() );
+
     return XR_SUCCESS;
 }
 
@@ -4042,109 +3935,116 @@ XRESULT GothicAPI::LoadMenuSettings( const std::string& file ) {
         GothicRendererSettings defaultRendererSettings;
         defaultRendererSettings.SetDefault();
 
-        s.ChangeWindowPreset = GetPrivateProfileIntA( "General", "ChangeToMode", 0, ini.c_str() );
-        s.DrawFog = GetPrivateProfileBoolA( "General", "EnableFog", true, ini );
-        s.FogRange = GetPrivateProfileIntA( "General", "FogRange", 0, ini.c_str() );
-        s.AtmosphericScattering = GetPrivateProfileBoolA( "General", "AtmosphericScattering", true, ini );
-        s.EnableHDR = GetPrivateProfileBoolA( "General", "EnableHDR", false, ini );
-        s.HDRToneMap = GothicRendererSettings::E_HDRToneMap( GetPrivateProfileIntA( "General", "HDRToneMap", 4, ini.c_str() ) );
-        s.EnableDebugLog = GetPrivateProfileBoolA( "General", "EnableDebugLog", defaultRendererSettings.EnableDebugLog, ini );
-        s.EnableAutoupdates = GetPrivateProfileBoolA( "General", "EnableAutoupdates", defaultRendererSettings.EnableAutoupdates, ini );
-        s.EnableGodRays = GetPrivateProfileBoolA( "General", "EnableGodRays", defaultRendererSettings.EnableGodRays, ini );
-        s.AllowNormalmaps = GetPrivateProfileBoolA( "General", "AllowNormalmaps", defaultRendererSettings.AllowNormalmaps, ini );
-        s.AllowNumpadKeys = GetPrivateProfileBoolA( "General", "AllowNumpadKeys", defaultRendererSettings.AllowNumpadKeys, ini );
-        s.EnableInactiveFpsLock = GetPrivateProfileBoolA( "General", "EnableInactiveFpsLock", defaultRendererSettings.EnableInactiveFpsLock, ini );
-        s.MTResoureceManager = GetPrivateProfileBoolA( "General", "MultiThreadResourceManager", defaultRendererSettings.MTResoureceManager, ini );
-        s.CompressBackBuffer = GetPrivateProfileBoolA( "General", "CompressBackBuffer", defaultRendererSettings.CompressBackBuffer, ini );
-        s.AnimateStaticVobs = GetPrivateProfileBoolA( "General", "AnimateStaticVobs", defaultRendererSettings.AnimateStaticVobs, ini );
-        s.DrawSectionIntersections = GetPrivateProfileBoolA( "General", "DrawWorldSectionIntersections", defaultRendererSettings.DrawSectionIntersections, ini );
-        s.SunLightStrength = GetPrivateProfileFloatA( "General", "SunLightStrength", defaultRendererSettings.SunLightStrength, ini );
-        s.DrawG1ForestPortals = GetPrivateProfileBoolA( "General", "DrawG1ForestPortals", defaultRendererSettings.DrawG1ForestPortals, ini );
+        const int loadedSettingsVersion = GetPrivateProfileIntA( "General", "Version", 0, ini.c_str() );
+        if ( loadedSettingsVersion == SETTINGS_VERSION_CURRENT )
+        {
+            s.ChangeWindowPreset = GetPrivateProfileIntA( "General", "ChangeToMode", 0, ini.c_str() );
+            s.DrawFog = GetPrivateProfileBoolA( "General", "EnableFog", true, ini );
+            s.FogRange = GetPrivateProfileIntA( "General", "FogRange", 0, ini.c_str() );
+            s.AtmosphericScattering = GetPrivateProfileBoolA( "General", "AtmosphericScattering", true, ini );
+            s.EnableHDR = GetPrivateProfileBoolA( "General", "EnableHDR", false, ini );
+            s.HDRToneMap = GothicRendererSettings::E_HDRToneMap( GetPrivateProfileIntA( "General", "HDRToneMap", 4, ini.c_str() ) );
+            s.EnableDebugLog = GetPrivateProfileBoolA( "General", "EnableDebugLog", defaultRendererSettings.EnableDebugLog, ini );
+            s.EnableAutoupdates = GetPrivateProfileBoolA( "General", "EnableAutoupdates", defaultRendererSettings.EnableAutoupdates, ini );
+            s.EnableGodRays = GetPrivateProfileBoolA( "General", "EnableGodRays", defaultRendererSettings.EnableGodRays, ini );
+            s.AllowNormalmaps = GetPrivateProfileBoolA( "General", "AllowNormalmaps", defaultRendererSettings.AllowNormalmaps, ini );
+            s.AllowNumpadKeys = GetPrivateProfileBoolA( "General", "AllowNumpadKeys", defaultRendererSettings.AllowNumpadKeys, ini );
+            s.EnableInactiveFpsLock = GetPrivateProfileBoolA( "General", "EnableInactiveFpsLock", defaultRendererSettings.EnableInactiveFpsLock, ini );
+            s.MTResoureceManager = GetPrivateProfileBoolA( "General", "MultiThreadResourceManager", defaultRendererSettings.MTResoureceManager, ini );
+            s.CompressBackBuffer = GetPrivateProfileBoolA( "General", "CompressBackBuffer", defaultRendererSettings.CompressBackBuffer, ini );
+            s.AnimateStaticVobs = GetPrivateProfileBoolA( "General", "AnimateStaticVobs", defaultRendererSettings.AnimateStaticVobs, ini );
+            s.SunLightStrength = GetPrivateProfileFloatA( "General", "SunLightStrength", defaultRendererSettings.SunLightStrength, ini );
+            s.DrawG1ForestPortals = GetPrivateProfileBoolA( "General", "DrawG1ForestPortals", defaultRendererSettings.DrawG1ForestPortals, ini );
 
-        /*
-        * Draw-distance is Loaded on a per World basis using LoadRendererWorldSettings
-        */
+            /*
+            * Draw-distance is Loaded on a per World basis using LoadRendererWorldSettings
+            */
 
-        s.EnableOcclusionCulling = GetPrivateProfileBoolA( "General", "EnableOcclusionCulling", defaultRendererSettings.EnableOcclusionCulling, ini );
-        s.FpsLimit = GetPrivateProfileIntA( "General", "FpsLimit", 0, ini.c_str() );
+            s.EnableOcclusionCulling = GetPrivateProfileBoolA( "General", "EnableOcclusionCulling", defaultRendererSettings.EnableOcclusionCulling, ini );
+            s.FpsLimit = GetPrivateProfileIntA( "General", "FpsLimit", 0, ini.c_str() );
 
-        // override INI settings with GMP minimum values.
-        if ( GMPModeActive ) {
-            s.OutdoorVobDrawRadius = std::max( 20000.f, s.OutdoorVobDrawRadius );
-            s.OutdoorSmallVobDrawRadius = std::max( 20000.f, s.OutdoorSmallVobDrawRadius );
-            s.SectionDrawRadius = std::max( 3, s.SectionDrawRadius );
-            s.EnableHDR = false;
+            // override INI settings with GMP minimum values.
+            if ( GMPModeActive ) {
+                s.OutdoorVobDrawRadius = std::max( 20000.f, s.OutdoorVobDrawRadius );
+                s.OutdoorSmallVobAndMobDrawRadius = std::max( 20000.f, s.OutdoorSmallVobAndMobDrawRadius );
+                s.SectionDrawRadius = std::max( 3, s.SectionDrawRadius );
+                s.EnableHDR = false;
+            }
+
+            static XMFLOAT3 defaultLightDirection = XMFLOAT3( 1, 1, 1 );
+
+            s.EnableShadows = GetPrivateProfileBoolA( "Shadows", "EnableShadows", defaultRendererSettings.EnableShadows, ini );
+            s.EnableSoftShadows = GetPrivateProfileBoolA( "Shadows", "EnableSoftShadows", defaultRendererSettings.EnableSoftShadows, ini );
+            s.ShadowMapSize = GetPrivateProfileIntA( "Shadows", "ShadowMapSize", defaultRendererSettings.ShadowMapSize, ini.c_str() );
+            s.EnablePointlightShadows = GothicRendererSettings::EPointLightShadowMode( GetPrivateProfileIntA( "Shadows", "PointlightShadows", GothicRendererSettings::EPointLightShadowMode::PLS_STATIC_ONLY, ini.c_str() ) );
+            s.WorldShadowRangeScale = GetPrivateProfileFloatA( "Shadows", "WorldShadowRangeScale", 1.0f, ini );
+            s.EnableDynamicLighting = GetPrivateProfileBoolA( "Shadows", "EnableDynamicLighting", defaultRendererSettings.EnableDynamicLighting, ini );
+            s.SmoothShadowCameraUpdate = GetPrivateProfileBoolA( "Shadows", "SmoothCameraUpdate", defaultRendererSettings.SmoothShadowCameraUpdate, ini );
+            s.ShadowStrength = GetPrivateProfileFloatA( "Shadows", "ShadowStrength", defaultRendererSettings.ShadowStrength, ini );
+            s.ShadowAOStrength = GetPrivateProfileFloatA( "Shadows", "ShadowAOStrength", defaultRendererSettings.ShadowAOStrength, ini );
+            s.WorldAOStrength = GetPrivateProfileFloatA( "Shadows", "WorldAOStrength", defaultRendererSettings.WorldAOStrength, ini );
+
+            INT2 res = {};
+            RECT desktopRect;
+            GetClientRect( GetDesktopWindow(), &desktopRect );
+            s.textureMaxSize = std::max<int>( 32, GetPrivateProfileIntA( "Display", "TextureQuality", 16384, ini.c_str() ) );
+            res.x = GetPrivateProfileIntA( "Display", "Width", desktopRect.right, ini.c_str() );
+            res.y = GetPrivateProfileIntA( "Display", "Height", desktopRect.bottom, ini.c_str() );
+            s.EnableVSync = GetPrivateProfileBoolA( "Display", "VSync", false, ini );
+            s.ForceFOV = GetPrivateProfileBoolA( "Display", "ForceFOV", defaultRendererSettings.ForceFOV, ini );
+            s.FOVHoriz = GetPrivateProfileIntA( "Display", "FOVHoriz", 90, ini.c_str() );
+            s.FOVVert = GetPrivateProfileIntA( "Display", "FOVVert", 90, ini.c_str() );
+            s.GammaValue = GetPrivateProfileFloatA( "Display", "Gamma", 1.0f, ini );
+            s.BrightnessValue = GetPrivateProfileFloatA( "Display", "Brightness", 1.0f, ini );
+            s.DisplayFlip = GetPrivateProfileBoolA( "Display", "DisplayFlip", false, ini );
+            s.LowLatency = GetPrivateProfileBoolA( "Display", "LowLatency", false, ini );
+            s.HDR_Monitor = GetPrivateProfileBoolA( "Display", "HDR_Monitor", false, ini );
+            s.StretchWindow = GetPrivateProfileBoolA( "Display", "StretchWindow", false, ini );
+            s.GothicUIScale = GetPrivateProfileFloatA( "Display", "UIScale", 1.0f, ini );
+            s.EnableRain = GetPrivateProfileBoolA( "Display", "Rain", true, ini );
+            s.EnableRainEffects = GetPrivateProfileBoolA( "Display", "RainEffects", true, ini );
+            s.LimitLightIntesity = GetPrivateProfileBoolA( "Display", "LimitLightIntesity", false, ini );
+
+            s.EnableSMAA = GetPrivateProfileBoolA( "SMAA", "Enabled", false, ini );
+            s.SharpenFactor = GetPrivateProfileFloatA( "SMAA", "SharpenFactor", 0.30f, ini );
+
+        #if ENABLE_TESSELATION > 0
+            s.AllowWorldMeshTesselation = GetPrivateProfileBoolA( "Tesselation", "AllowWorldMeshTesselation", false, ini );
+            s.EnableTesselation = GetPrivateProfileBoolA( "Tesselation", "EnableTesselation", false, ini );
+        #endif
+
+            HBAOSettings defaultHBAOSettings;
+            s.HbaoSettings.Enabled = GetPrivateProfileBoolA( "HBAO", "Enabled", defaultHBAOSettings.Enabled, ini );
+            s.HbaoSettings.Bias = GetPrivateProfileFloatA( "HBAO", "Bias", defaultHBAOSettings.Bias, ini );
+            s.HbaoSettings.Radius = GetPrivateProfileFloatA( "HBAO", "Radius", defaultHBAOSettings.Radius, ini );
+            s.HbaoSettings.PowerExponent = GetPrivateProfileFloatA( "HBAO", "PowerExponent", defaultHBAOSettings.PowerExponent, ini );
+            s.HbaoSettings.BlurSharpness = GetPrivateProfileFloatA( "HBAO", "BlurSharpness", defaultHBAOSettings.BlurSharpness, ini );
+            //s.HbaoSettings.EnableDualLayerAO = GetPrivateProfileIntA( "HBAO", "EnableDualLayerAO", defaultHBAOSettings.EnableDualLayerAO, ini.c_str() );
+            s.HbaoSettings.EnableBlur = GetPrivateProfileBoolA( "HBAO", "EnableBlur", defaultHBAOSettings.EnableBlur, ini );
+            s.HbaoSettings.SsaoBlurRadius = GetPrivateProfileIntA( "HBAO", "SsaoBlurRadius", defaultHBAOSettings.SsaoBlurRadius, ini.c_str() );
+            s.HbaoSettings.SsaoStepCount = GetPrivateProfileIntA( "HBAO", "SsaoStepCount", defaultHBAOSettings.SsaoStepCount, ini.c_str() );
+
+            s.EnableCustomFontRendering = GetPrivateProfileBoolA( "FontRendering", "Enable", defaultRendererSettings.EnableCustomFontRendering, ini );
+
+            // Fix the shadow range
+            s.WorldShadowRangeScale = Toolbox::GetRecommendedWorldShadowRangeScaleForSize( s.ShadowMapSize );
+
+            // Fix the resolution if the players maximum resolution got lower
+            /*RECT r;
+            GetClientRect( GetDesktopWindow(), &r );
+            if ( res.x > r.right || res.y > r.bottom ) {
+                LogInfo() << "Reducing resolution from (" << res.x << ", " << res.y << " to (" << r.right << ", " << r.bottom << ") because users desktop resolution got lowered";
+                res = INT2( r.right, r.bottom );
+            }*/
+
+            res.x = std::max<int>( res.x, 800 );
+            res.y = std::max<int>( res.y, 600 );
+            s.LoadedResolution = res;
+        } // if ( loadedSettingsVersion == SETTINGS_VERSION_CURRENT )
+        else
+        {
+            LogInfo() << "Outdated main settings! Ignoring.";
         }
-
-        static XMFLOAT3 defaultLightDirection = XMFLOAT3( 1, 1, 1 );
-
-        s.EnableShadows = GetPrivateProfileBoolA( "Shadows", "EnableShadows", defaultRendererSettings.EnableShadows, ini );
-        s.EnableSoftShadows = GetPrivateProfileBoolA( "Shadows", "EnableSoftShadows", defaultRendererSettings.EnableSoftShadows, ini );
-        s.ShadowMapSize = GetPrivateProfileIntA( "Shadows", "ShadowMapSize", defaultRendererSettings.ShadowMapSize, ini.c_str() );
-        s.EnablePointlightShadows = GothicRendererSettings::EPointLightShadowMode( GetPrivateProfileIntA( "Shadows", "PointlightShadows", GothicRendererSettings::EPointLightShadowMode::PLS_STATIC_ONLY, ini.c_str() ) );
-        s.WorldShadowRangeScale = GetPrivateProfileFloatA( "Shadows", "WorldShadowRangeScale", 1.0f, ini );
-        s.EnableDynamicLighting = GetPrivateProfileBoolA( "Shadows", "EnableDynamicLighting", defaultRendererSettings.EnableDynamicLighting, ini );
-        s.SmoothShadowCameraUpdate = GetPrivateProfileBoolA( "Shadows", "SmoothCameraUpdate", defaultRendererSettings.SmoothShadowCameraUpdate, ini );
-        s.ShadowStrength = GetPrivateProfileFloatA( "Shadows", "ShadowStrength", defaultRendererSettings.ShadowStrength, ini );
-        s.ShadowAOStrength = GetPrivateProfileFloatA( "Shadows", "ShadowAOStrength", defaultRendererSettings.ShadowAOStrength, ini );
-        s.WorldAOStrength = GetPrivateProfileFloatA( "Shadows", "WorldAOStrength", defaultRendererSettings.WorldAOStrength, ini );
-
-        INT2 res = {};
-        RECT desktopRect;
-        GetClientRect( GetDesktopWindow(), &desktopRect );
-        s.textureMaxSize = std::max<int>( 32, GetPrivateProfileIntA( "Display", "TextureQuality", 16384, ini.c_str() ) );
-        res.x = GetPrivateProfileIntA( "Display", "Width", desktopRect.right, ini.c_str() );
-        res.y = GetPrivateProfileIntA( "Display", "Height", desktopRect.bottom, ini.c_str() );
-        s.EnableVSync = GetPrivateProfileBoolA( "Display", "VSync", false, ini );
-        s.ForceFOV = GetPrivateProfileBoolA( "Display", "ForceFOV", defaultRendererSettings.ForceFOV, ini );
-        s.FOVHoriz = GetPrivateProfileIntA( "Display", "FOVHoriz", 90, ini.c_str() );
-        s.FOVVert = GetPrivateProfileIntA( "Display", "FOVVert", 90, ini.c_str() );
-        s.GammaValue = GetPrivateProfileFloatA( "Display", "Gamma", 1.0f, ini );
-        s.BrightnessValue = GetPrivateProfileFloatA( "Display", "Brightness", 1.0f, ini );
-        s.DisplayFlip = GetPrivateProfileBoolA( "Display", "DisplayFlip", false, ini );
-        s.LowLatency = GetPrivateProfileBoolA( "Display", "LowLatency", false, ini );
-        s.HDR_Monitor = GetPrivateProfileBoolA( "Display", "HDR_Monitor", false, ini );
-        s.StretchWindow = GetPrivateProfileBoolA( "Display", "StretchWindow", false, ini );
-        s.GothicUIScale = GetPrivateProfileFloatA( "Display", "UIScale", 1.0f, ini );
-        s.EnableRain = GetPrivateProfileBoolA( "Display", "Rain", true, ini );
-        s.EnableRainEffects = GetPrivateProfileBoolA( "Display", "RainEffects", true, ini );
-        s.LimitLightIntesity = GetPrivateProfileBoolA( "Display", "LimitLightIntesity", false, ini );
-
-        s.EnableSMAA = GetPrivateProfileBoolA( "SMAA", "Enabled", false, ini );
-        s.SharpenFactor = GetPrivateProfileFloatA( "SMAA", "SharpenFactor", 0.30f, ini );
-
-    #if ENABLE_TESSELATION > 0
-        s.AllowWorldMeshTesselation = GetPrivateProfileBoolA( "Tesselation", "AllowWorldMeshTesselation", false, ini );
-        s.EnableTesselation = GetPrivateProfileBoolA( "Tesselation", "EnableTesselation", false, ini );
-    #endif
-
-        HBAOSettings defaultHBAOSettings;
-        s.HbaoSettings.Enabled = GetPrivateProfileBoolA( "HBAO", "Enabled", defaultHBAOSettings.Enabled, ini );
-        s.HbaoSettings.Bias = GetPrivateProfileFloatA( "HBAO", "Bias", defaultHBAOSettings.Bias, ini );
-        s.HbaoSettings.Radius = GetPrivateProfileFloatA( "HBAO", "Radius", defaultHBAOSettings.Radius, ini );
-        s.HbaoSettings.PowerExponent = GetPrivateProfileFloatA( "HBAO", "PowerExponent", defaultHBAOSettings.PowerExponent, ini );
-        s.HbaoSettings.BlurSharpness = GetPrivateProfileFloatA( "HBAO", "BlurSharpness", defaultHBAOSettings.BlurSharpness, ini );
-        //s.HbaoSettings.EnableDualLayerAO = GetPrivateProfileIntA( "HBAO", "EnableDualLayerAO", defaultHBAOSettings.EnableDualLayerAO, ini.c_str() );
-        s.HbaoSettings.EnableBlur = GetPrivateProfileBoolA( "HBAO", "EnableBlur", defaultHBAOSettings.EnableBlur, ini );
-        s.HbaoSettings.SsaoBlurRadius = GetPrivateProfileIntA( "HBAO", "SsaoBlurRadius", defaultHBAOSettings.SsaoBlurRadius, ini.c_str() );
-        s.HbaoSettings.SsaoStepCount = GetPrivateProfileIntA( "HBAO", "SsaoStepCount", defaultHBAOSettings.SsaoStepCount, ini.c_str() );
-
-        s.EnableCustomFontRendering = GetPrivateProfileBoolA( "FontRendering", "Enable", defaultRendererSettings.EnableCustomFontRendering, ini );
-
-        // Fix the shadow range
-        s.WorldShadowRangeScale = Toolbox::GetRecommendedWorldShadowRangeScaleForSize( s.ShadowMapSize );
-
-        // Fix the resolution if the players maximum resolution got lower
-        /*RECT r;
-        GetClientRect( GetDesktopWindow(), &r );
-        if ( res.x > r.right || res.y > r.bottom ) {
-            LogInfo() << "Reducing resolution from (" << res.x << ", " << res.y << " to (" << r.right << ", " << r.bottom << ") because users desktop resolution got lowered";
-            res = INT2( r.right, r.bottom );
-        }*/
-
-        res.x = std::max<int>( res.x, 800 );
-        res.y = std::max<int>( res.y, 600 );
-        s.LoadedResolution = res;
     }
 
     LogInfo() << "Applying Commandline-Overrides ...";
@@ -4659,25 +4559,6 @@ void GothicAPI::PrintModInfo() {
     PrintMessageTimed( INT2( 5, 180 ), "Device: " + gpu );
 }
 
-#if ENABLE_TESSELATION > 0
-/** Applies tesselation-settings for all mesh-parts using the given info */
-void GothicAPI::ApplyTesselationSettingsForAllMeshPartsUsing( MaterialInfo* info, int amount ) {
-    for ( std::map<int, std::map<int, WorldMeshSectionInfo>>::iterator itx = Engine::GAPI->GetWorldSections().begin(); itx != Engine::GAPI->GetWorldSections().end(); itx++ ) {
-        for ( std::map<int, WorldMeshSectionInfo>::iterator ity = itx->second.begin(); ity != itx->second.end(); ity++ ) {
-            WorldMeshSectionInfo& section = ity->second;
-
-
-            for ( auto it = section.WorldMeshes.begin(); it != section.WorldMeshes.end(); ++it ) {
-                if ( it->first.Info == info && it->second->IndicesPNAEN.empty() && info->TextureTesselationSettings.buffer.VT_TesselationFactor > 0.5f ) {
-                    // Tesselate this mesh
-                    WorldConverter::TesselateMesh( it->second, amount );
-                }
-            }
-        }
-    }
-}
-#endif
-
 /** Returns the current weight of the rain-fx. The bigger value of ours and gothics is returned. */
 float GothicAPI::GetRainFXWeight() {
     float myRainFxWeight = RendererState.RendererSettings.RainSceneWettness;
@@ -4758,4 +4639,10 @@ void GothicAPI::ResetRenderStates() {
 /** Get sky timescale variable */
 float GothicAPI::GetSkyTimeScale() {
     return SkyRenderer->GetAtmoshpereSettings().SkyTimeScale;
+}
+
+void GothicAPI::AddGhostForDrawing( SkeletalVobInfo* ghost, float dist )
+{
+    GhostSkeletalVobs.emplace_back( dist, ghost ); // kmarecki todo: this is dumb
+    std::push_heap( GhostSkeletalVobs.begin(), GhostSkeletalVobs.end(), CompareGhostDistance );
 }

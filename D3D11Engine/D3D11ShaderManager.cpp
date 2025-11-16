@@ -368,6 +368,9 @@ XRESULT D3D11ShaderManager::Init() {
     Shaders.push_back( ShaderInfo( "PS_PortalDiffuse", "PS_PortalDiffuse.hlsl", "p" ) ); //forest portals, doors, etc.
     Shaders.push_back( ShaderInfo( "PS_WaterfallFoam", "PS_WaterfallFoam.hlsl", "p" ) );     //foam on at the base of waterfalls
 
+    Shaders.push_back( ShaderInfo( "PS_VisualizeDepth", "PS_VisualizeDepth.hlsl", "p"));
+    Shaders.push_back( ShaderInfo( "VS_FullScreenTriangle", "VS_FullScreenTriangle.hlsl", "v" ) );
+
     makros.clear();
 
     m.Name = "APPLY_RAIN_EFFECTS";

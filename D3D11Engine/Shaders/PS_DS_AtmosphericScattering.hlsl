@@ -98,7 +98,11 @@ float IsWet(float3 wsPosition, Texture2D shadowmap, SamplerComparisonState sampl
 	return shadowmap.SampleCmpLevelZero( samplerState, projectedTexCoords.xy, vShadowSamplingPos.z - bias);
 }
 
-float ComputeShadowValue(float2 uv, float3 wsPosition, Texture2D shadowmap, SamplerComparisonState samplerState, float distance, float vertLighting, matrix viewProj, float bias = 0.01f, float softnessScale = 1.0f)
+float InvLerpSat(float a, float b, float x){
+  return saturate((x - a) / (b - a));
+}
+
+float ComputeShadowValue(float2 uv, float3 wsPosition, Texture2D shadowmap, SamplerComparisonState samplerState, float vertLighting, matrix viewProj, float bias = 0.01f, float softnessScale = 1.0f)
 {
 	// Reconstruct VS World ShadowViewPosition from depth
 	float4 vShadowSamplingPos = mul(float4(wsPosition, 1), viewProj);
@@ -106,8 +110,9 @@ float ComputeShadowValue(float2 uv, float3 wsPosition, Texture2D shadowmap, Samp
 	
 	float2 projectedTexCoords = vShadowSamplingPos.xy * float2(0.5f, -0.5f) + float2(0.5f, 0.5f);	
 	float shadow = 1.0f;
+    
 	if( !(projectedTexCoords.x > 1 || projectedTexCoords.y > 1 ||
-		projectedTexCoords.x < 0 || projectedTexCoords.y < 0))
+		projectedTexCoords.x < 0 || projectedTexCoords.y < 0) )
 	{
 #if SHD_FILTER_16TAP_PCF
 		//return shadowmap.SampleCmpLevelZero( samplerState, projectedTexCoords.xy, vShadowSamplingPos.z - 0.00001f);
@@ -153,13 +158,10 @@ float ComputeShadowValue(float2 uv, float3 wsPosition, Texture2D shadowmap, Samp
 		shadow = shadowmap.SampleCmpLevelZero( samplerState, projectedTexCoords.xy, vShadowSamplingPos.z - bias);
 #endif
 	}
-	
-	float border;
-	border = pow(abs(projectedTexCoords.x), 16.0f);
-	border += pow(abs(projectedTexCoords.y), 16.0f);
-	border += pow(abs(1.0f-projectedTexCoords.x), 16.0f);
-	border += pow(abs(1.0f-projectedTexCoords.y), 16.0f);
-	shadow = lerp(shadow, vertLighting, saturate(border));
+
+    // kmarecki: my goal is to have as stable shadow range on rotation as possible
+    const float use_vertex_lighting = InvLerpSat(0.45, 0.5, distance(float3(projectedTexCoords.xy, vShadowSamplingPos.z), 0.5));
+	shadow = lerp(shadow, vertLighting, use_vertex_lighting);
 	
 	return saturate(shadow);
 }
@@ -229,7 +231,7 @@ void ApplyRainNormalDeformation(inout float3 vsNormal, float3 wsPosition, inout 
 void ApplySceneWettness(float3 wsPosition, float3 vsPosition, float3 vsDir, inout float3 vsNormal, in out float3 diffuse, in out float specIntensity, in out float specPower, out float specAdd)
 {
 	// Ask the rain-shadowmap if we can hit this pixel
-	float pixelWettnes = ComputeShadowValue(0.0f, wsPosition, TX_RainShadowmap, SS_Comp, vsPosition.z, 1.0f, mul(SQ_RainView, SQ_RainProj), 0.0001f, 2.5f) * AC_SceneWettness;
+	float pixelWettnes = ComputeShadowValue(0.0f, wsPosition, TX_RainShadowmap, SS_Comp, 1.0f, mul(SQ_RainView, SQ_RainProj), 0.0001f, 2.5f) * AC_SceneWettness;
 	pixelWettnes = pixelWettnes < 0.001f ? 0 : pixelWettnes;
 	
 	//IsWet(wsPosition, TX_RainShadowmap, SS_Comp) * AC_SceneWettness;
@@ -329,7 +331,7 @@ float4 PSMain( PS_INPUT Input ) : SV_TARGET
 	// Get shadowing
 	float shadow = 0.0f;
 	if(AC_LightPos.y > 0) // only get shadow value if it isn't night-time otherwise report that the whole scene is in shadow
-		shadow = ComputeShadowValue(uv, wsPosition, TX_Shadowmap, SS_Comp, vsPosition.z, vertLighting, mul(SQ_ShadowView, SQ_ShadowProj), lerp(0.00005f, 0.0001f, vsPosition.z / 1000));
+		shadow = ComputeShadowValue(uv, wsPosition, TX_Shadowmap, SS_Comp, vertLighting, mul(SQ_ShadowView, SQ_ShadowProj), lerp(0.00005f, 0.0001f, vsPosition.z / 1000));
 #else
 	float shadow = vertLighting;
 #endif

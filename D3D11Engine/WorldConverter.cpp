@@ -28,14 +28,14 @@ WorldConverter::WorldConverter() {}
 WorldConverter::~WorldConverter() {}
 
 /** Collects all world-polys in the specific range. Drops all materials that have no alphablending */
-void WorldConverter::WorldMeshCollectPolyRange( const float3& position, float range, std::map<int, std::map<int, WorldMeshSectionInfo>>& inSections, std::map<MeshKey, WorldMeshInfo*, cmpMeshKey>& outMeshes ) {
+void WorldConverter::WorldMeshCollectPolyRange( const float3& position, float range, std::map<int, std::map<int, WorldMeshSectionInfo>>& inSections, std::map<MeshKey, MeshInfo*, cmpMeshKey>& outMeshes ) {
     INT2 s = GetSectionOfPos( position );
     MeshKey opaqueKey;
     opaqueKey.Material = nullptr;
     opaqueKey.Info = nullptr;
     opaqueKey.Texture = nullptr;
 
-    WorldMeshInfo* opaqueMesh = new WorldMeshInfo;
+    MeshInfo* opaqueMesh = new MeshInfo;
     outMeshes[opaqueKey] = opaqueMesh;
 
     FXMVECTOR xmPosition = XMLoadFloat3( position.toXMFLOAT3() );
@@ -49,11 +49,11 @@ void WorldConverter::WorldMeshCollectPolyRange( const float3& position, float ra
             if ( len < 2 ) {
                 // Check all polys from all meshes
                 for ( auto const& it : ity.second.WorldMeshes ) {
-                    WorldMeshInfo* m;
+                    MeshInfo* m;
 
                     // Create new mesh-part for alphatested surfaces
                     if ( it.first.Texture && it.first.Texture->HasAlphaChannel() ) {
-                        m = new WorldMeshInfo;
+                        m = new MeshInfo;
                         outMeshes[it.first] = m;
                     } else {
                         // Just use the same mesh for opaque surfaces
@@ -103,7 +103,7 @@ void WorldConverter::WorldMeshCollectPolyRange( const float3& position, float ra
 }
 
 /** Converts a loaded custommesh to be the worldmesh */
-XRESULT WorldConverter::LoadWorldMeshFromFile( const std::string& file, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections, WorldInfo* info, MeshInfo** outWrappedMesh ) {
+XRESULT WorldConverter::LoadWorldMeshFromFile( const std::string& file, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections, WorldInfo* info ) {
     GMesh* mesh = new GMesh();
 
     const float worldScale = 100.0f;
@@ -204,7 +204,7 @@ XRESULT WorldConverter::LoadWorldMeshFromFile( const std::string& file, std::map
             if ( section.WorldMeshes.find( key ) == section.WorldMeshes.end() ) {
                 key.Info = Engine::GAPI->GetMaterialInfoFrom( key.Texture );
 
-                section.WorldMeshes[key] = new WorldMeshInfo;
+                section.WorldMeshes[key] = new MeshInfo;
 
             }
 
@@ -277,56 +277,8 @@ XRESULT WorldConverter::LoadWorldMeshFromFile( const std::string& file, std::map
         }
     }
 
-    std::vector<ExVertexStruct> wrappedVertices;
-    std::vector<unsigned int> wrappedIndices;
-    std::vector<unsigned int> offsets;
-
-    // Calculate fat vertexbuffer
-    WorldConverter::WrapVertexBuffers( vertexBuffers, indexBuffers, wrappedVertices, wrappedIndices, offsets );
-
-    // Propergate the offsets
-    int i = 0;
-    for ( auto& itx : *outSections ) {
-        for ( auto& ity : itx.second ) {
-            int numIndices = 0;
-            for ( auto const& it : ity.second.WorldMeshes ) {
-                it.second->BaseIndexLocation = offsets[i];
-                numIndices += it.second->Indices.size();
-
-                i++;
-            }
-
-            ity.second.NumIndices = numIndices;
-
-            if ( !ity.second.WorldMeshes.empty() )
-                ity.second.BaseIndexLocation = (*ity.second.WorldMeshes.begin()).second->BaseIndexLocation;
-        }
-    }
-
-    // Create the buffers for wrapped mesh
-    MeshInfo* wmi = new MeshInfo;
-    Engine::GraphicsEngine->CreateVertexBuffer( &wmi->MeshVertexBuffer );
-    Engine::GraphicsEngine->CreateVertexBuffer( &wmi->MeshIndexBuffer );
-
-    // Init and fill them
-    wmi->MeshVertexBuffer->Init( &wrappedVertices[0], wrappedVertices.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-    wmi->MeshIndexBuffer->Init( &wrappedIndices[0], wrappedIndices.size() * sizeof( unsigned int ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-
-    *outWrappedMesh = wmi;
-
     // Calculate the approx midpoint of the world
     avgSections /= static_cast<float>(numSections);
-
-    if ( info ) {
-        WorldInfo i;
-        XMStoreFloat2( &i.MidPoint, avgSections * WORLD_SECTION_SIZE );
-        i.LowestVertex = 0;
-        i.HighestVertex = 0;
-
-        memcpy( info, &i, sizeof( WorldInfo ) );
-    }
-
-
     return XR_SUCCESS;
 }
 
@@ -342,14 +294,13 @@ bool AdditionalCheckWaterFall(zCTexture* texture)
 }
 
 /** Converts the worldmesh into a more usable format */
-HRESULT WorldConverter::ConvertWorldMesh( zCPolygon** polys, unsigned int numPolygons, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections, WorldInfo* info, MeshInfo** outWrappedMesh, bool indoorLocation ) {
+HRESULT WorldConverter::ConvertWorldMesh( zCPolygon** polys, unsigned int numPolygons, std::map<int, std::map<int, WorldMeshSectionInfo>>* outSections2D, WorldInfo* info, bool indoorLocation ) {
     // Go through every polygon and put it into its section
-    for ( unsigned int i = 0; i < numPolygons; i++ ) {
-        zCPolygon* poly = polys[i];
 
+    auto ShouldContinueAndTagPortalMaterials = []( zCPolygon* poly ) {
         // Check if we even need this polygon
         if ( poly->GetPolyFlags()->GhostOccluder ) {
-            continue;
+            return true;
         }
 
         // Flag portals so that we can apply a different PS shader later
@@ -358,28 +309,25 @@ HRESULT WorldConverter::ConvertWorldMesh( zCPolygon** polys, unsigned int numPol
             if ( zCTexture* tex = polymat->GetTextureSingle() ) {
                 std::string textureName = tex->GetNameWithoutExt();
                 if ( textureName == "OWODFLWOODGROUND" ) {
-                    continue; // this is a ground texture that is sometimes re-used for visual tricks to darken tunnels, etc. We don't want to treat this as a portal.
+                    return true; // this is a ground texture that is sometimes re-used for visual tricks to darken tunnels, etc. We don't want to treat this as a portal.
                 } else {
                     MaterialInfo* info = Engine::GAPI->GetMaterialInfoFrom( tex );
                     info->MaterialType = MaterialInfo::MT_Portal;
                 }
             } else {
-                continue;
+                return true;
             }
         }
+        return false;
+    };
 
-        // Calculate midpoint of this triange to get the section
-        XMFLOAT3 avgPos;
-        XMStoreFloat3( &avgPos, (XMLoadFloat3( poly->getVertices()[0]->Position.toXMFLOAT3() ) + XMLoadFloat3( poly->getVertices()[1]->Position.toXMFLOAT3() ) + XMLoadFloat3( poly->getVertices()[2]->Position.toXMFLOAT3() )) / 3.0f );
- 
-        INT2 section = GetSectionOfPos( avgPos );
-        WorldMeshSectionInfo& sectionInfo = (*outSections)[section.x][section.y];
-        sectionInfo.WorldCoordinates = section;
+    std::map<int, std::map<int, std::map<MeshKey, std::vector<ExVertexStruct>, cmpMeshKey>>> sections2D_unindexedTriangleList;
+    for ( unsigned int i = 0; i < numPolygons; i++ ) {
+        zCPolygon* poly = polys[i];
 
-        XMFLOAT3& bbmin = sectionInfo.BoundingBox.Min;
-        XMFLOAT3& bbmax = sectionInfo.BoundingBox.Max;
-
-        DWORD sectionColor = float4( (section.x % 2) + 0.5f, (section.x % 2) + 0.5f, 1, 1 ).ToDWORD();
+        if ( ShouldContinueAndTagPortalMaterials( poly ) ) continue;
+        
+        const int numVerts = poly->GetNumPolyVertices();
 
         zCMaterial* mat = poly->GetMaterial();
         if ( poly->GetNumPolyVertices() < 3 ) {
@@ -387,27 +335,20 @@ HRESULT WorldConverter::ConvertWorldMesh( zCPolygon** polys, unsigned int numPol
         }
 
         // Extract poly vertices
-        std::vector<ExVertexStruct> polyVertices;
-        polyVertices.reserve( poly->GetNumPolyVertices() );
+        std::vector<ExVertexStruct> polyVerticesFan;
+        polyVerticesFan.reserve( poly->GetNumPolyVertices() );
+
+        
         for ( int v = 0; v < poly->GetNumPolyVertices(); v++ ) {
             zCVertex* vertex = poly->getVertices()[v];
             zCVertFeature* feature = poly->getFeatures()[v];
 
-            polyVertices.emplace_back();
-            ExVertexStruct& t = polyVertices.back();
+            polyVerticesFan.emplace_back();
+            ExVertexStruct& t = polyVerticesFan.back();
             t.Position = vertex->Position;
             t.TexCoord = feature->texCoord;
             t.Normal = feature->normal;
             t.Color = feature->lightStatic;
-
-            // Check bounding box
-            bbmin.x = bbmin.x > vertex->Position.x ? vertex->Position.x : bbmin.x;
-            bbmin.y = bbmin.y > vertex->Position.y ? vertex->Position.y : bbmin.y;
-            bbmin.z = bbmin.z > vertex->Position.z ? vertex->Position.z : bbmin.z;
-
-            bbmax.x = bbmax.x < vertex->Position.x ? vertex->Position.x : bbmax.x;
-            bbmax.y = bbmax.y < vertex->Position.y ? vertex->Position.y : bbmax.y;
-            bbmax.z = bbmax.z < vertex->Position.z ? vertex->Position.z : bbmax.z;
 
             if ( poly->GetLightmap() ) {
                 t.TexCoord2 = poly->GetLightmap()->GetLightmapUV( *t.Position.toXMFLOAT3() );
@@ -435,17 +376,31 @@ HRESULT WorldConverter::ConvertWorldMesh( zCPolygon** polys, unsigned int numPol
             }
         }
 
-        // Use the map to put the polygon to those using the same material
+        zCTexture* materialTexture = mat != nullptr ? mat->GetTextureSingle() : nullptr;
+        const MeshKey key{ materialTexture, mat, Engine::GAPI->GetMaterialInfoFrom( materialTexture ) };
 
-        MeshKey key;
-        key.Texture = mat != nullptr ? mat->GetTextureSingle() : nullptr;
-        key.Material = mat;
+        {
+            std::vector<ExVertexStruct> polyVerticiesList;
+            TriangleFanToList( &polyVerticesFan[0], polyVerticesFan.size(), &polyVerticiesList );
+            const int numTriangles = numVerts - 2; // triangle fan
+            for ( int triangle = 0; triangle < numTriangles; triangle++ ) {
 
-        if ( sectionInfo.WorldMeshes.count( key ) == 0 ) {
-            key.Info = Engine::GAPI->GetMaterialInfoFrom( key.Texture );
-            sectionInfo.WorldMeshes[key] = new WorldMeshInfo;
+                const ExVertexStruct v0 = polyVerticesFan[0];
+                const ExVertexStruct v1 = polyVerticesFan[triangle + 2];
+                const ExVertexStruct v2 = polyVerticesFan[triangle + 1];
+
+                const __m128 p0 = _mm_set_ps( 1, v0.Position.z, v0.Position.y, v0.Position.x );
+                const __m128 p1 = _mm_set_ps( 1, v1.Position.z, v1.Position.y, v1.Position.x );
+                const __m128 p2 = _mm_set_ps( 1, v2.Position.z, v2.Position.y, v2.Position.x );
+                const __m128 pAVG = _mm_div_ps( _mm_add_ps( p0, _mm_add_ps( p1, p2 ) ), _mm_set_ps1( 3.f ) );
+
+                const INT2 section = GetSectionOfPos( XMFLOAT3(pAVG.m128_f32) );
+                
+                sections2D_unindexedTriangleList[section.x][section.y][key].push_back( v0 );
+                sections2D_unindexedTriangleList[section.x][section.y][key].push_back( v1 );
+                sections2D_unindexedTriangleList[section.x][section.y][key].push_back( v2 );
+            }
         }
-        TriangleFanToList( &polyVertices[0], polyVertices.size(), &sectionInfo.WorldMeshes[key]->Vertices );
 
         if ( mat && mat->GetMatGroup() == zMAT_GROUP_WATER // Check for water
             && !mat->HasAlphaTest() ) 
@@ -468,114 +423,47 @@ HRESULT WorldConverter::ConvertWorldMesh( zCPolygon** polys, unsigned int numPol
             }
 #else
             // Give water surfaces a water-shader
-            MaterialInfo* info = Engine::GAPI->GetMaterialInfoFrom( key.Texture );
+            MaterialInfo* info = Engine::GAPI->GetMaterialInfoFrom( mat->GetTextureSingle() );
             if ( info ) {
                 info->PixelShader = "PS_Water";
                 info->MaterialType = MaterialInfo::MT_Water;
             }
 #endif
         }
+
+        
     }
 
     XMVECTOR avgSections = XMVectorZero();
     int numSections = 0;
 
-    std::list<std::vector<ExVertexStruct>*> vertexBuffers;
-    std::list<std::vector<VERTEX_INDEX>*> indexBuffers;
-
     // Create the vertexbuffers for every material
-    for ( auto const& itx : *outSections ) {
+    for ( auto const& itx : sections2D_unindexedTriangleList ) {
         for ( auto const& ity : itx.second ) {
             numSections++;
             avgSections += XMVectorSet( (float)itx.first, (float)ity.first, 0, 0 );
 
-            for ( auto const& it : ity.second.WorldMeshes ) {
-                std::vector<ExVertexStruct> indexedVertices;
-                std::vector<VERTEX_INDEX> indices;
-                IndexVertices( &it.second->Vertices[0], it.second->Vertices.size(), indexedVertices, indices );
+            const int sectionXCoordinate = itx.first;
+            const int sectionYCoordinate = ity.first;
 
-                it.second->Vertices = indexedVertices;
-                it.second->Indices = indices;
-
-                // Create the buffers
-                Engine::GraphicsEngine->CreateVertexBuffer( &it.second->MeshVertexBuffer );
-                Engine::GraphicsEngine->CreateVertexBuffer( &it.second->MeshIndexBuffer );
-
-                // Generate normals
-                GenerateVertexNormals( it.second->Vertices, it.second->Indices );
-
-                // Optimize faces
-                it.second->MeshVertexBuffer->OptimizeFaces( &it.second->Indices[0],
-                    reinterpret_cast<byte*>(&it.second->Vertices[0]),
-                    it.second->Indices.size(),
-                    it.second->Vertices.size(),
-                    sizeof( ExVertexStruct ) );
-
-                // Then optimize vertices
-                it.second->MeshVertexBuffer->OptimizeVertices( &it.second->Indices[0],
-                    reinterpret_cast<byte*>(&it.second->Vertices[0]),
-                    it.second->Indices.size(),
-                    it.second->Vertices.size(),
-                    sizeof( ExVertexStruct ) );
-
-                // Init and fill them
-                it.second->MeshVertexBuffer->Init( &it.second->Vertices[0], it.second->Vertices.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-                it.second->MeshIndexBuffer->Init( &it.second->Indices[0], it.second->Indices.size() * sizeof( VERTEX_INDEX ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-
-
-                // Remember them, to wrap then up later
-                vertexBuffers.emplace_back( &it.second->Vertices );
-                indexBuffers.emplace_back( &it.second->Indices );
+            __m128 aabbMin = _mm_set_ps1( FLT_MAX );
+            __m128 aabbMax = _mm_set_ps1( -FLT_MAX );
+            for ( auto & it : ity.second ) {
+                const MeshKey meshKey = it.first;
+                const std::vector<ExVertexStruct>& unindexedVertexBuffer = it.second;
+                (*outSections2D)[sectionXCoordinate][sectionYCoordinate].WorldMeshes[meshKey] = new MeshInfo( unindexedVertexBuffer );
+                aabbMin = _mm_min_ps( aabbMin, (*outSections2D)[sectionXCoordinate][sectionYCoordinate].WorldMeshes[meshKey]->aabbMin );
+                aabbMax = _mm_max_ps( aabbMax, (*outSections2D)[sectionXCoordinate][sectionYCoordinate].WorldMeshes[meshKey]->aabbMax );
             }
+            (*outSections2D)[sectionXCoordinate][sectionYCoordinate].BoundingBox.Min = XMFLOAT3( &aabbMin.m128_f32[0] );
+            (*outSections2D)[sectionXCoordinate][sectionYCoordinate].BoundingBox.Max = XMFLOAT3( &aabbMax.m128_f32[0] );
+            (*outSections2D)[sectionXCoordinate][sectionYCoordinate].WorldCoordinates = INT2( sectionXCoordinate, sectionYCoordinate );
+
         }
     }
-
-    std::vector<ExVertexStruct> wrappedVertices;
-    std::vector<unsigned int> wrappedIndices;
-    std::vector<unsigned int> offsets;
-
-    // Calculate fat vertexbuffer
-    WorldConverter::WrapVertexBuffers( vertexBuffers, indexBuffers, wrappedVertices, wrappedIndices, offsets );
-
-    // Propergate the offsets
-    int i = 0;
-    for ( auto const& itx : *outSections ) {
-        for ( auto const& ity : itx.second ) {
-            for ( auto const& it : ity.second.WorldMeshes ) {
-                it.second->BaseIndexLocation = offsets[i];
-
-                i++;
-            }
-        }
-    }
-
-    // Create the buffers for wrapped mesh
-    MeshInfo* wmi = new MeshInfo();
-    Engine::GraphicsEngine->CreateVertexBuffer( &wmi->MeshVertexBuffer );
-    Engine::GraphicsEngine->CreateVertexBuffer( &wmi->MeshIndexBuffer );
-
-    // Init and fill them
-    wmi->MeshVertexBuffer->Init( &wrappedVertices[0], wrappedVertices.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-    wmi->MeshIndexBuffer->Init( &wrappedIndices[0], wrappedIndices.size() * sizeof( unsigned int ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-
-    *outWrappedMesh = wmi;
 
     // Calculate the approx midpoint of the world
     avgSections /= (float)numSections;
-
-    if ( info ) {
-        /*WorldInfo i;
-        i.MidPoint = avgSections * WORLD_SECTION_SIZE;
-        i.LowestVertex = 0;
-        i.HighestVertex = 0;
-
-        memcpy(info, &i, sizeof(WorldInfo));*/
-
-        XMStoreFloat2( &info->MidPoint, avgSections * WORLD_SECTION_SIZE );
-        info->LowestVertex = 0;
-        info->HighestVertex = 0;
-    }
-    //SaveSectionsToObjUnindexed("Test.obj", (*outSections));
 
     return XR_SUCCESS;
 }
@@ -647,19 +535,20 @@ void WorldConverter::GenerateFullSectionMesh( WorldMeshSectionInfo& section ) {
     Engine::GAPI->GetRendererState().RendererInfo.SkeletalVerticesDataSize += section.FullStaticMesh->Vertices.size() * sizeof( ExVertexStruct );
 }
 
-/** Returns what section the given position is in */
-INT2 WorldConverter::GetSectionOfPos( const float3& pos ) {
+INT3 WorldConverter::GetSectionOfPos3D( const float3& pos, const unsigned sectionSize )
+{
     // Find out where it belongs
-    int px = static_cast<int>((pos.x / WORLD_SECTION_SIZE) + 0.5f);
-    int py = static_cast<int>((pos.z / WORLD_SECTION_SIZE) + 0.5f);
+    int px = static_cast<int>((pos.x / sectionSize) + 0.5f);
+    int py = static_cast<int>((pos.y / sectionSize) + 0.5f);
+    int pz = static_cast<int>((pos.z / sectionSize) + 0.5f);
+    return INT3(px, py, pz);
+}
 
-    // Fix the centerpiece
-    /*if (pos.x < 0)
-        px-=1;
-
-    if (pos.z < 0)
-        py-=1;*/
-
+/** Returns what section the given position is in */
+INT2 WorldConverter::GetSectionOfPos( const float3& pos, unsigned sectionSize ) {
+    // Find out where it belongs
+    int px = static_cast<int>((pos.x / sectionSize) + 0.5f);
+    int py = static_cast<int>((pos.z / sectionSize) + 0.5f);
     return INT2( px, py );
 }
 
@@ -1019,7 +908,7 @@ void WorldConverter::ExtractProgMeshProtoFromModel( zCModel* model, MeshVisualIn
         // Propergate the offsets
         int i = 0;
         for ( auto const& it : meshInfos ) {
-            it->BaseIndexLocation = offsets[i++];
+            it->BaseIndexLocationMI = offsets[i++];
         }
 
         MeshInfo* wmi = new MeshInfo;
@@ -1036,7 +925,6 @@ void WorldConverter::ExtractProgMeshProtoFromModel( zCModel* model, MeshVisualIn
     meshInfo->BBox.Min = bbmin;
     meshInfo->BBox.Max = bbmax;
     XMStoreFloat( &meshInfo->MeshSize, XMVector3Length( (XMLoadFloat3( &bbmin ) - XMLoadFloat3( &bbmax )) ) );
-    XMStoreFloat3( &meshInfo->MidPoint, 0.5f * (XMLoadFloat3( &bbmin ) + XMLoadFloat3( &bbmax )) );
 
     meshInfo->Visual = model;
     meshInfo->VisualName = visualName;
@@ -1303,7 +1191,7 @@ void WorldConverter::Extract3DSMeshFromVisual2( zCProgMeshProto* visual, MeshVis
         // Propergate the offsets
         int i = 0;
         for ( auto const& it : meshInfos ) {
-            it->BaseIndexLocation = offsets[i];
+            it->BaseIndexLocationMI = offsets[i];
 
             i++;
         }
@@ -1322,7 +1210,6 @@ void WorldConverter::Extract3DSMeshFromVisual2( zCProgMeshProto* visual, MeshVis
     meshInfo->BBox.Min = bbmin;
     meshInfo->BBox.Max = bbmax;
     XMStoreFloat( &meshInfo->MeshSize, XMVector3Length( (XMLoadFloat3( &bbmin ) - XMLoadFloat3( &bbmax )) ) );
-    XMStoreFloat3( &meshInfo->MidPoint, 0.5f * (XMLoadFloat3( &bbmin ) + XMLoadFloat3( &bbmax )) );
 
     meshInfo->Visual = visual;
     meshInfo->VisualName = visual->GetObjectName();
@@ -1351,15 +1238,25 @@ struct CmpClass // class comparing vertices in the set
 
         return false;
     }
+
+    bool operator() ( const std::pair<float4, int>& p1, const std::pair<float4, int>& p2 ) const {
+        if ( fabs( p1.first.x - p2.first.x ) > eps ) return p1.first.x < p2.first.x;
+        if ( fabs( p1.first.y - p2.first.y ) > eps ) return p1.first.y < p2.first.y;
+        if ( fabs( p1.first.z - p2.first.z ) > eps ) return p1.first.z < p2.first.z;
+
+        return false;
+    }
 };
 
 /** Indexes the given vertex array */
-void WorldConverter::IndexVertices( ExVertexStruct* input, unsigned int numInputVertices, std::vector<ExVertexStruct>& outVertices, std::vector<VERTEX_INDEX>& outIndices ) {
-    std::set<std::pair<ExVertexStruct, int>, CmpClass> vertices;
+template<class T, class U>
+void WorldConverter::IndexVertices( const T* input, unsigned int numInputVertices, std::vector<T>& outVertices, std::vector<U>& outIndices ) {
+    std::set<std::pair<T, int>, CmpClass> vertices;
     int index = 0;
+    assert( numInputVertices < std::numeric_limits<U>::max() );
 
     for ( unsigned int i = 0; i < numInputVertices; i++ ) {
-        std::set<std::pair<ExVertexStruct, int>>::iterator it = vertices.find( std::make_pair( input[i], 0/*this value doesn't matter*/ ) );
+        std::set<std::pair<T, int>>::iterator it = vertices.find( std::make_pair( input[i], 0/*this value doesn't matter*/ ) );
         if ( it != vertices.end() ) outIndices.emplace_back( it->second );
         else {
             vertices.insert( std::make_pair( input[i], index ) );
@@ -1368,7 +1265,7 @@ void WorldConverter::IndexVertices( ExVertexStruct* input, unsigned int numInput
     }
 
     // TODO: Remove this and fix it properly!
-    /*for (std::set<std::pair<ExVertexStruct, int>>::iterator it=vertices.begin(); it!=vertices.end(); it++)
+    /*for (std::set<std::pair<T, int>>::iterator it=vertices.begin(); it!=vertices.end(); it++)
     {
         if ( static_cast<size_t>(it->second) >= vertices.size() )
         {
@@ -1378,7 +1275,7 @@ void WorldConverter::IndexVertices( ExVertexStruct* input, unsigned int numInput
         }
     }
 
-    for (std::vector<VERTEX_INDEX>::iterator it=outIndices.begin(); it!=outIndices.end(); it++)
+    for (std::vector<U>::iterator it=outIndices.begin(); it!=outIndices.end(); it++)
     {
         if ( static_cast<size_t>(*it) >= vertices.size() )
         {
@@ -1390,7 +1287,7 @@ void WorldConverter::IndexVertices( ExVertexStruct* input, unsigned int numInput
 
     // Check for overlaying triangles and throw them out
     // Some mods do that for the worldmesh for example
-    std::set<std::tuple<VERTEX_INDEX, VERTEX_INDEX, VERTEX_INDEX>> triangles;
+    std::set<std::tuple<U, U, U>> triangles;
     for ( size_t i = 0; i < outIndices.size(); i += 3 ) {
         // Insert every combination of indices here. Duplicates will be ignored
         triangles.insert( std::make_tuple( outIndices[i + 0], outIndices[i + 1], outIndices[i + 2] ) );
@@ -1416,27 +1313,10 @@ void WorldConverter::IndexVertices( ExVertexStruct* input, unsigned int numInput
         outVertices[it.second] = it.first;
     }
 }
-
-void WorldConverter::IndexVertices( ExVertexStruct* input, unsigned int numInputVertices, std::vector<ExVertexStruct>& outVertices, std::vector<unsigned int>& outIndices ) {
-    std::set<std::pair<ExVertexStruct, int>, CmpClass> vertices;
-    unsigned int index = 0;
-
-    for ( unsigned int i = 0; i < numInputVertices; i++ ) {
-        std::set<std::pair<ExVertexStruct, int>>::iterator it = vertices.find( std::make_pair( input[i], 0/*this value doesn't matter*/ ) );
-        if ( it != vertices.end() ) outIndices.emplace_back( it->second );
-        else {
-            vertices.insert( std::make_pair( input[i], index ) );
-            outIndices.emplace_back( index++ );
-        }
-    }
-
-    // Notice that the vertices in the set are not sorted by the index
-    // so you'll have to rearrange them like this:
-    outVertices.clear();
-    outVertices.resize( vertices.size() );
-    for ( auto const& it : vertices )
-        outVertices[it.second] = it.first;
-}
+// for GPU:
+template void WorldConverter::IndexVertices<ExVertexStruct, VERTEX_INDEX>( const ExVertexStruct* input, unsigned int numInputVertices, std::vector<ExVertexStruct>& outVertices, std::vector<VERTEX_INDEX>& outIndices );
+// for CPU culling
+template void WorldConverter::IndexVertices<float4,         unsigned int>( const float4*         input, unsigned int numInputVertices, std::vector<float4>&         outVertices, std::vector<unsigned int>& outIndices );
 
 /** Computes vertex normals for a mesh with face normals */
 void WorldConverter::GenerateVertexNormals( std::vector<ExVertexStruct>& vertices, std::vector<VERTEX_INDEX>& indices ) {
@@ -1655,20 +1535,6 @@ void WorldConverter::CreatePNAENInfoFor( MeshInfo* mesh, bool softNormals ) {
     mesh->MeshVertexBuffer->Init( &mesh->VerticesPNAEN[0], mesh->VerticesPNAEN.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
 }
 
-void WorldConverter::CreatePNAENInfoFor( WorldMeshInfo* mesh, bool softNormals ) {
-    delete mesh->MeshIndexBufferPNAEN;
-    Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshIndexBufferPNAEN );
-
-    delete mesh->MeshVertexBuffer;
-    Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshVertexBuffer );
-
-    mesh->VerticesPNAEN = mesh->Vertices;
-
-    MeshModifier::ComputePNAEN18Indices( mesh->VerticesPNAEN, mesh->Indices, mesh->IndicesPNAEN, true, softNormals );
-    mesh->MeshIndexBufferPNAEN->Init( &mesh->IndicesPNAEN[0], mesh->IndicesPNAEN.size() * sizeof( VERTEX_INDEX ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-    mesh->MeshVertexBuffer->Init( &mesh->VerticesPNAEN[0], mesh->VerticesPNAEN.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-}
-
 /** Turns a MeshInfo into PNAEN */
 void WorldConverter::CreatePNAENInfoFor( SkeletalMeshInfo* mesh, MeshInfo* bindPoseMesh, bool softNormals ) {
     delete mesh->MeshIndexBufferPNAEN;
@@ -1740,66 +1606,3 @@ void WorldConverter::ConvertExVerticesTozCPolygons( const std::vector<ExVertexSt
         polyArray.emplace_back( poly );
     }
 }
-
-#if ENABLE_TESSELATION > 0
-/** Tesselates the given mesh the given amount of times */
-void WorldConverter::TesselateMesh( WorldMeshInfo* mesh, int amount ) {
-    // Copy old vertices so we can directly write to the vectors again
-    std::vector<ExVertexStruct> vxOld = mesh->Vertices;
-    std::vector<unsigned short> ixOld = mesh->Indices;
-
-    // Tesselate if the outcome would still be in 16-bit range
-    if ( amount > 1 && mesh->Vertices.size() + (mesh->Indices.size() / 3) < 0x0000FFFF ) {
-        std::vector<ExVertexStruct> meshTess;
-        for ( unsigned int i = 0; i < mesh->Indices.size(); i += 3 ) {
-            ExVertexStruct vx[3];
-            vx[0] = mesh->Vertices[mesh->Indices[i]];
-            vx[1] = mesh->Vertices[mesh->Indices[i + 1]];
-            vx[2] = mesh->Vertices[mesh->Indices[i + 2]];
-
-            std::vector<ExVertexStruct> triTess;
-            WorldConverter::TesselateTriangle( vx, triTess, 1 );
-
-            // Append
-            for ( unsigned int v = 0; v < triTess.size(); v++ ) {
-                meshTess.emplace_back( triTess[v] );
-            }
-        }
-
-        mesh->Vertices.clear();
-        mesh->Indices.clear();
-
-        // Index
-        WorldConverter::IndexVertices( &meshTess[0], meshTess.size(), mesh->Vertices, mesh->Indices );
-    }
-
-    MeshModifier::ComputePNAEN18Indices( mesh->Vertices, mesh->Indices, mesh->IndicesPNAEN, true, true );
-    if ( mesh->Vertices.size() >= 0xFFFF ) {
-        // Too large
-        return;
-    }
-
-
-    // Cleanup
-    delete mesh->MeshVertexBuffer;
-    delete mesh->MeshIndexBuffer;
-    delete mesh->MeshIndexBufferPNAEN;
-
-    // Recreate the buffers
-    Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshVertexBuffer );
-    Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshIndexBufferPNAEN );
-    Engine::GraphicsEngine->CreateVertexBuffer( &mesh->MeshIndexBuffer );
-
-    // Init and fill them
-    mesh->MeshVertexBuffer->Init( &mesh->Vertices[0], mesh->Vertices.size() * sizeof( ExVertexStruct ), D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-    mesh->MeshIndexBufferPNAEN->Init( &mesh->IndicesPNAEN[0], mesh->IndicesPNAEN.size() * sizeof( VERTEX_INDEX ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-    mesh->MeshIndexBuffer->Init( &mesh->Indices[0], mesh->Indices.size() * sizeof( VERTEX_INDEX ), D3D11VertexBuffer::B_INDEXBUFFER, D3D11VertexBuffer::U_IMMUTABLE );
-
-    mesh->TesselationSettings.buffer.VT_TesselationFactor = 1.0f;
-    mesh->TesselationSettings.buffer.VT_DisplacementStrength = 0.5f;
-    mesh->TesselationSettings.UpdateConstantbuffer();
-
-    // Mark dirty
-    mesh->SaveInfo = true;
-}
-#endif

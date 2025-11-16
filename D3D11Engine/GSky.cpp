@@ -199,8 +199,8 @@ XRESULT GSky::RenderSky() {
     XMStoreFloat3( &LightDir, XMVector3Normalize( XMLoadFloat3( &LightDir ) ) );
     //Atmosphere.SpherePosition.y = -Atmosphere.InnerRadius;
 
-    Atmosphere.SpherePosition.x = 0;//Engine::GAPI->GetLoadedWorldInfo()->MidPoint.x;
-    Atmosphere.SpherePosition.z = 0;//Engine::GAPI->GetLoadedWorldInfo()->MidPoint.y;
+    Atmosphere.SpherePosition.x = 0;
+    Atmosphere.SpherePosition.z = 0;
     Atmosphere.SpherePosition.y = 0;//Engine::GAPI->GetLoadedWorldInfo()->LowestVertex - Atmosphere.InnerRadius;
 
     XMFLOAT3 sp = camPos;

@@ -350,7 +350,7 @@ XRESULT D2DSettingsDialog::InitControls() {
 	SV_Slider* outdoorVobsSmallDDSlider = new SV_Slider( MainView, MainPanel );
 	outdoorVobsSmallDDSlider->SetPositionAndSize( D2D1::Point2F( 10, 22 ), D2D1::SizeF( 150, 15 ) );
 	outdoorVobsSmallDDSlider->AlignUnder( outdoorVobsSmallDDLabel, 5 );
-	outdoorVobsSmallDDSlider->SetDataToUpdate( &Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius );
+	outdoorVobsSmallDDSlider->SetDataToUpdate( &Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius );
 	outdoorVobsSmallDDSlider->SetIsIntegralSlider( true );
 	outdoorVobsSmallDDSlider->SetDisplayMultiplier( 0.001f );
 	if ( GMPModeActive ) {
@@ -358,7 +358,7 @@ XRESULT D2DSettingsDialog::InitControls() {
 	} else {
 		outdoorVobsSmallDDSlider->SetMinMax( 0.0f, 99999.0f );
 	}
-	outdoorVobsSmallDDSlider->SetValue( Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobDrawRadius );
+	outdoorVobsSmallDDSlider->SetValue( Engine::GAPI->GetRendererState().RendererSettings.OutdoorSmallVobAndMobDrawRadius );
 
 	SV_Label* visualFXDDLabel = new SV_Label( MainView, MainPanel );
 	visualFXDDLabel->SetPositionAndSize( D2D1::Point2F( 10, 10 ), D2D1::SizeF( 150, 12 ) );
@@ -441,13 +441,6 @@ XRESULT D2DSettingsDialog::InitControls() {
 	dynShadowSlider->SetMinMax( 0.0f, GothicRendererSettings::_PLS_NUM_SETTINGS - 1 );
 	dynShadowSlider->SetDisplayValues( { "Disabled", "Static", "Update dynamic", "Full" } );
 	dynShadowSlider->SetValue( static_cast<float>(Engine::GAPI->GetRendererState().RendererSettings.EnablePointlightShadows) );
-
-    SV_Checkbox* drawSectionIntersectionsCheckbox = new SV_Checkbox( MainView, MainPanel );
-    drawSectionIntersectionsCheckbox->SetSize( D2D1::SizeF( 160, 35 ) );
-    drawSectionIntersectionsCheckbox->SetCaption( L"Draw World Section Intersections" );
-    drawSectionIntersectionsCheckbox->SetDataToUpdate( &Engine::GAPI->GetRendererState().RendererSettings.DrawSectionIntersections );
-    drawSectionIntersectionsCheckbox->AlignUnder( dynShadowSlider, 17 );
-    drawSectionIntersectionsCheckbox->SetChecked( Engine::GAPI->GetRendererState().RendererSettings.DrawSectionIntersections );
 
 	// Third column
 	// FOV

@@ -148,7 +148,6 @@ void GOcean::CreateFresnelMap( Microsoft::WRL::ComPtr<ID3D11Device1> pd3dDevice 
     init_data.SysMemSlicePitch = 0;
 
     pd3dDevice->CreateTexture1D( &tex_desc, &init_data, FresnelMap.GetAddressOf() );
-    assert( g_pFresnelMap );
 
     delete[] buffer; buffer = nullptr;
 
@@ -160,7 +159,6 @@ void GOcean::CreateFresnelMap( Microsoft::WRL::ComPtr<ID3D11Device1> pd3dDevice 
     srv_desc.Texture1D.MostDetailedMip = 0;
 
     pd3dDevice->CreateShaderResourceView( FresnelMap.Get(), &srv_desc, FresnelMapSRV.GetAddressOf() );
-    assert( g_pSRV_Fresnel );
 }
 
 /** Adds a patch at the given location */

@@ -96,12 +96,6 @@ struct PipelineState
 	/** Sets the state up for instanced rendering */
 	virtual void SetupInstancing(BaseVertexBuffer* InstanceData, unsigned int baseInstanceLocation = 0)=0;
 
-	/** Constructs a state out of the given dataset */
-	virtual void MakeState(WorldMeshInfo* data, zCMaterial* material, unsigned int frame)=0;
-
-	/** Constructs a state out of the given dataset */
-	virtual void MakeState(MeshInfo* data, zCMaterial* material, unsigned int frame)=0;
-
 	/** Last frame this state was accurate on. If this state is
 	outdated, it should be renewed by using the visual-objects for example */
 	unsigned int StateVersion;

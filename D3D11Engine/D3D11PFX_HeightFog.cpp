@@ -50,8 +50,8 @@ XRESULT D3D11PFX_HeightFog::Render( RenderToTextureBuffer* fxbuffer ) {
 	float ffar = 60000.0f;
     float secScale = std::min<float>( Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius, Engine::GAPI->GetRendererState().RendererSettings.FogRange + 3 );
 
-	cb.HF_WeightZNear = std::max( 0.0f, WORLD_SECTION_SIZE * ((secScale - 0.5f) * 0.7f) - (ffar - fnear) ); // Keep distance from original fog but scale the near-fog up to section draw distance
-	cb.HF_WeightZFar = WORLD_SECTION_SIZE * ((secScale - 0.5f) * 0.8f);
+	cb.HF_WeightZNear = std::max( 0.0f, WORLD_2D_SECTION_SIZE * ((secScale - 0.5f) * 0.7f) - (ffar - fnear) ); // Keep distance from original fog but scale the near-fog up to section draw distance
+	cb.HF_WeightZFar = WORLD_2D_SECTION_SIZE * ((secScale - 0.5f) * 0.8f);
 
 	float atmoMax = 83200.0f; // TODO: Calculate!
 	float atmoMin = 27799.9922f;
@@ -73,9 +73,9 @@ XRESULT D3D11PFX_HeightFog::Render( RenderToTextureBuffer* fxbuffer ) {
 		cb.HF_GlobalDensity = Toolbox::lerp( cb.HF_GlobalDensity, cb.HF_GlobalDensity * 2, Engine::GAPI->GetFogOverride() );
 
 		// Use other fog-values for fog-zones
-		float distNear = WORLD_SECTION_SIZE * ((ffar - fnear) / ffar);
-		cb.HF_WeightZNear = Toolbox::lerp( cb.HF_WeightZNear, WORLD_SECTION_SIZE * 0.09f, Engine::GAPI->GetFogOverride() );
-		cb.HF_WeightZFar = Toolbox::lerp( cb.HF_WeightZFar, WORLD_SECTION_SIZE * 0.8, Engine::GAPI->GetFogOverride() );
+		float distNear = WORLD_2D_SECTION_SIZE * ((ffar - fnear) / ffar);
+		cb.HF_WeightZNear = Toolbox::lerp( cb.HF_WeightZNear, WORLD_2D_SECTION_SIZE * 0.09f, Engine::GAPI->GetFogOverride() );
+		cb.HF_WeightZFar = Toolbox::lerp( cb.HF_WeightZFar, WORLD_2D_SECTION_SIZE * 0.8, Engine::GAPI->GetFogOverride() );
 	}
 
 	//Engine::GAPI->GetRendererState().RendererSettings.FogColorMod;

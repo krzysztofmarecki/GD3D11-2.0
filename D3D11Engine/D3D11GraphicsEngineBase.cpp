@@ -264,7 +264,7 @@ XRESULT D3D11GraphicsEngineBase::OnStartWorldRendering() {
     UpdateTransformsCB();
 
     // Force farplane
-    Engine::GAPI->SetFarPlane( Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius * WORLD_SECTION_SIZE );
+    Engine::GAPI->SetFarPlane( Engine::GAPI->GetRendererState().RendererSettings.SectionDrawRadius * WORLD_2D_SECTION_SIZE );
 
     return XR_SUCCESS;
 }

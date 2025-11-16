@@ -214,46 +214,20 @@ void D3D11PointLight::RenderFullCubemap() {
     bool noNPCs = !DrawnOnce;//!LightInfo->Vob->IsStatic();
 
     // Draw cubemap
-    std::map<MeshKey, WorldMeshInfo*, cmpMeshKey>* wc = &WorldMeshCache;
+    std::map<MeshKey, MeshInfo*, cmpMeshKey>* wc = &WorldMeshCache;
 
     // Don't use the cache if we have moved
     if ( WorldCacheInvalid )
         wc = nullptr;
 
-    engine->RenderShadowCube( LightInfo->Vob->GetPositionWorldXM(), range, *DepthCubemap, nullptr, nullptr, false, LightInfo->IsIndoorVob, noNPCs, &VobCache, &SkeletalVobCache, wc );
+    const zTBBox3D aabbGothic = LightInfo->Vob->GetBBox();
+    const __m128 pos = LightInfo->Vob->GetPositionWorldXM();
+    const __m128 aabbMin = _mm_set_ps( 1, aabbGothic.Min.z, aabbGothic.Min.y, aabbGothic.Min.x );
+    const __m128 aabbMax = _mm_set_ps( 1, aabbGothic.Max.z, aabbGothic.Max.y, aabbGothic.Max.x );
+
+    engine->RenderShadowCube( pos, range, aabbMin, aabbMax, *DepthCubemap, nullptr, nullptr, false, LightInfo->IsIndoorVob, noNPCs, &VobCache, &SkeletalVobCache, wc );
 
     //Engine::GAPI->GetRendererState().RendererSettings.DrawSkeletalMeshes = oldDrawSkel;
-}
-
-/** Renders the scene with the given view-proj-matrices */
-void D3D11PointLight::RenderCubemapFace( const XMFLOAT4X4& view, const XMFLOAT4X4& proj, UINT faceIdx ) {
-    D3D11GraphicsEngine* engine = reinterpret_cast<D3D11GraphicsEngine*>(Engine::GraphicsEngine); // TODO: Remove and use newer system!
-    CameraReplacement cr;
-    XMStoreFloat3( &cr.PositionReplacement, LightInfo->Vob->GetPositionWorldXM() );
-    cr.ProjectionReplacement = proj;
-    cr.ViewReplacement = view;
-
-    // Replace gothics camera
-    Engine::GAPI->SetCameraReplacementPtr( &cr );
-
-    if ( engine->GetDummyCubeRT() )
-        engine->GetContext()->ClearRenderTargetView( engine->GetDummyCubeRT()->GetRTVCubemapFace( faceIdx ).Get(), reinterpret_cast<float*>(&float4( 0, 0, 0, 0 )) );
-
-    // Disable shadows for NPCs
-    // TODO: Only for the player himself, because his shadows look ugly when using a torch
-    //bool oldDrawSkel = Engine::GAPI->GetRendererState().RendererSettings.DrawSkeletalMeshes;
-    //Engine::GAPI->GetRendererState().RendererSettings.DrawSkeletalMeshes = false;
-
-    float range = LightInfo->Vob->GetLightRange() * 1.1f;
-
-    // Draw cubemap face
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> debugRTV = engine->GetDummyCubeRT() != nullptr ? engine->GetDummyCubeRT()->GetRTVCubemapFace( faceIdx ) : nullptr;
-    engine->RenderShadowCube( LightInfo->Vob->GetPositionWorldXM(), range, *DepthCubemap, DepthCubemap->GetDSVCubemapFace( faceIdx ).Get(), debugRTV.Get(), false );
-
-    //Engine::GAPI->GetRendererState().RendererSettings.DrawSkeletalMeshes = oldDrawSkel;
-
-    // Reset settings
-    Engine::GAPI->SetCameraReplacementPtr( nullptr );
 }
 
 /** Binds the shadowmap to the pixelshader */

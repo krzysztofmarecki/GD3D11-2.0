@@ -516,7 +516,7 @@ struct GothicRendererSettings {
 
     /** Sets the default values for this struct */
     void SetDefault() {
-        SectionDrawRadius = 4;
+        SectionDrawRadius = 10;
 
         FpsLimit = 0;
         DrawVOBs = true;
@@ -529,7 +529,7 @@ struct GothicRendererSettings {
 
         DrawSky = true;
         DrawFog = true;
-        FogRange = 0;
+        FogRange = 7;
         EnableHDR = false;
         HDRToneMap = E_HDRToneMap::ToneMap_Simple;
         ReplaceSunDirection = false;
@@ -542,21 +542,15 @@ struct GothicRendererSettings {
 
         FastShadows = false;
         MaxNumFaces = 0;
-        IndoorVobDrawRadius = 5000.0f;
-        OutdoorVobDrawRadius = 30000.0f;
-        SkeletalMeshDrawRadius = 6000.0f;
-        VisualFXDrawRadius = 10000.0f;
-
-#if BUILD_SPACER_NET
-        VisualFXDrawRadius = 16000.0f;
-#endif
-
-        OutdoorSmallVobDrawRadius = 10000.0f;
+        IndoorVobDrawRadius = 25'000.0f;
+        OutdoorVobDrawRadius = 99'999.0f;
+        VisualFXDrawRadius = 10'000.0f;
+        OutdoorSmallVobAndMobDrawRadius = 50'000.0f;
         SmallVobSize = 1500.0f;
 
 
 #ifdef  BUILD_SPACER_NET
-        OutdoorSmallVobDrawRadius = 30000.0f;
+        OutdoorSmallVobAndMobDrawRadius = 30000.0f;
         IndoorVobDrawRadius = 10000.0f;
         SectionDrawRadius = 8;
 #endif //  BUILD_SPACER_NET
@@ -594,8 +588,8 @@ struct GothicRendererSettings {
         TesselationRange = 8.0f;
 
         textureMaxSize = 16384;
-        ShadowMapSize = 2048;
-        WorldShadowRangeScale = 8.0f;
+        ShadowMapSize = 4096;
+        WorldShadowRangeScale = 4.0f;
 
         ShadowStrength = 0.40f;
         ShadowAOStrength = 0.50f;
@@ -608,11 +602,11 @@ struct GothicRendererSettings {
         BrightnessValue = 1.0f;
         GammaValue = 1.0f;
 
-        EnableOcclusionCulling = false;
+        EnableOcclusionCulling = true;
         EnableSoftShadows = true;
         EnableShadows = true;
         EnableVSync = false;
-        DoZPrepass = true;
+        DoZPrepass = false;
         SortRenderQueue = true;
         DrawThreaded = true;
 
@@ -624,14 +618,13 @@ struct GothicRendererSettings {
         EnablePointlightShadows = PLS_UPDATE_DYNAMIC;
         MinLightShadowUpdateRange = 300.0f;
         PartialDynamicShadowUpdates = true;
-        DrawSectionIntersections = true;
 
         EnableGodRays = true;
 
         FOVHoriz = 90.0f;
         FOVVert = 90.0f;
 
-        SharpenFactor = 0.2f;
+        SharpenFactor = 0.0f;
 
         RainRadiusRange = 5000.0f;
         RainHeightRange = 1000.0f;
@@ -670,7 +663,7 @@ struct GothicRendererSettings {
 
         ForceFOV = false;
 
-        ChangeWindowPreset = 0;
+        ChangeWindowPreset = 2;
         StretchWindow = true;
         SmoothShadowCameraUpdate = true;
         DisplayFlip = false;
@@ -722,6 +715,7 @@ struct GothicRendererSettings {
     E_HDRToneMap HDRToneMap;
     bool EnableVSync;
     bool EnableSMAA;
+    bool VisualizeOcclusionBuffersAndShadowMap = false;
 #if ENABLE_TESSELATION > 0
     bool EnableTesselation;
     bool AllowWorldMeshTesselation;
@@ -750,7 +744,6 @@ struct GothicRendererSettings {
     EPointLightShadowMode EnablePointlightShadows;
     float MinLightShadowUpdateRange;
     bool PartialDynamicShadowUpdates;
-    bool DrawSectionIntersections;
 
     int MaxNumFaces;
 
@@ -759,8 +752,7 @@ struct GothicRendererSettings {
     int SectionDrawRadius;
     float IndoorVobDrawRadius;
     float OutdoorVobDrawRadius;
-    float SkeletalMeshDrawRadius;
-    float OutdoorSmallVobDrawRadius;
+    float OutdoorSmallVobAndMobDrawRadius;
     float VisualFXDrawRadius;
     float SmallVobSize;
     float WorldShadowRangeScale;
@@ -843,7 +835,6 @@ struct GothicRendererTiming {
         TT_WorldMesh,
         TT_Vobs,
         TT_Lighting,
-        TT_SkeletalMeshes
     };
 
     void Start() {
@@ -865,10 +856,6 @@ struct GothicRendererTiming {
         case TT_Lighting:
             LightingMS = _timer.GetDelta() * 1000.0f;
             break;
-
-        case TT_SkeletalMeshes:
-            SkeletalMeshesMS = _timer.GetDelta() * 1000.0f;
-            break;
         }
     }
 
@@ -881,11 +868,102 @@ struct GothicRendererTiming {
         TotalMS = _totalTimer.GetDelta() * 1000.0f;
     }
 
+    std::chrono::time_point<std::chrono::high_resolution_clock> timepointBegin_onBeginFrame;
+    std::chrono::time_point<std::chrono::high_resolution_clock> timepointEnd_onBeginFrame;
+    std::chrono::time_point<std::chrono::high_resolution_clock> timepointBegin_OnStartWorldRendering;
+    std::chrono::time_point<std::chrono::high_resolution_clock> timepointEnd_OnStartWorldRendering;
+    std::chrono::time_point<std::chrono::high_resolution_clock> timepointBegin_OnEndFrame;
+    std::chrono::time_point<std::chrono::high_resolution_clock> timepointEnd_OnEndFrame;
+    std::chrono::time_point<std::chrono::high_resolution_clock> timepointAfterCameraUpdate;
     float WorldMeshMS;
     float VobsMS;
     float LightingMS;
-    float SkeletalMeshesMS;
     float TotalMS;
+    float TotalD3D11Ms;
+    float OccluderRenderMainCameraMs;
+    float OccluderRenderShadowMapMs;
+    float WaitingForRenderMainCameraMs;
+    float WaitingForCollectVobsMainCameraMs;
+    float WaitingForCollectVobsShadowMapMs;
+    float WaitingForCollectMobsMainCameraMs;
+    float WaitingForCollectMobsShadowMapMs;
+    float WaitingForCollectLightsMs;
+    float DelayKickOccluderRenderMainCameraMs;
+    float DelayKickOccluderRenderShadowMapMs;
+
+    float WaitingForShadowMapsMs;
+    float RenderShadowMapsMs;
+    float RenderShadowMapsSkeletalMeshesMs;
+    float RenderMainCameraSkeletalMeshesMs;
+    float RenderMainCameraMobsMs;
+    float VisibilityTestMs;
+    float CollectVisibleVobsMainCameraMs;
+    float CollectVisibleMobsMainCameraMs;
+    float CollectVisibleLightsMs;
+    float CollectVisibleVobsShadowMapMs;
+    float CollectVisibleMobsShadowMapMs;
+    float VisibilityTestTriangleInnerMs;
+    float VisibilityTestPrepMs;
+    float DrawVobsInnerMs;
+    float DrawVobsShadowMapMs;
+    float BetweenOnBeginFrame_OnStartWorldRenderingMs;
+    float BetweenOnStartWorldRendering_OnEndFrameMs;
+    float BetweenOnEndFrame_OnBeginFrameMs;
+    float BetweenSetCamera_OnStartWorldRenderMs;
+    float OnBeginFrameMs;
+    float OnStartWorldRenderingMs;
+    float OnEndFrameMs;
+
+    float DrawWorldMeshNaiveMs;
+    float DrawWorldMeshMs;
+    float OnStartWorldRenderRestMs;
+    float timer0;
+    float timer1;
+    float timer2;
+    float timer3;
+
+    float t0;
+    float t1;
+    float t2;
+    float t3;
+    float t4;
+    float t5;
+    float t6;
+    float t7;
+    float t8;
+    float t9;
+    float t10;
+    float t11;
+    float t12;
+    float t13;
+    float t14;
+    float t15;
+    float t16;
+    float t17;
+    float t18;
+    float t19;
+    float t20;
+    float t21;
+    float t22;
+    float t23;
+    float t24;
+    float t25;
+    float t26;
+    float t27;
+    float t28;
+    float t29;
+    float t30;
+
+    float MapUnmapMs;
+    float MapUnmapGlobalMs;
+    float PercentOfCulledNodes = 0;
+    float PercentOfCulledWorldBatches = 0;
+    int NumOfFrustumTests = 0;
+    int NumOfFrustumTestsCulled = 0;
+    int NumOfVisibilityTests = 0;
+    int NumOfVisibilityTestsCulled = 0;
+    int NumOfAdditionallyCulled = 0;
+    int NumOfMarkedAsVisible = 0;
 
 private:
     BasicTimer _timer;
@@ -940,14 +1018,20 @@ struct GothicRendererInfo {
     unsigned int FramePipelineStates;
 
     int FrameDrawnTriangles;
+    int FrameDrawnTrianglesGBuffer;
+    int FrameDrawnTrianglesAlphaBlendsAndDecals;
+    int FrameDrawnTrianglesSun;
+    int FrameDrawnTrianglesLocalLights;
     int FrameDrawnVobs;
     int FrameVobUpdates;
     int FrameNumSectionsDrawn;
+    int FrameDrawCalls;
     int FPS;
     float FarPlane;
     float NearPlane;
     int FrameDrawnLights;
     int WorldMeshDrawCalls;
+    int MostTrianglesInCPUCulling;
 
     GothicRendererTiming Timing;
 

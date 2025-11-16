@@ -197,7 +197,7 @@ public:
     }
 
     /** Return the world/global bbox of the vob */
-    zTBBox3D GetBBox() {
+    zTBBox3D GetBBox() const {
         return *reinterpret_cast<zTBBox3D*>(THISPTR_OFFSET( GothicMemoryLocations::zCVob::Offset_WorldBBOX ));
     }
 
@@ -254,8 +254,10 @@ public:
 
 #ifndef BUILD_SPACER_NET
     /** Returns whether the visual of this vob is visible */
-    bool GetShowVisual() {
+    bool GetShowVisual() const {
 #ifndef BUILD_SPACER
+        // kmarecki: we cache ptr to vob flags so we cut 1 layer of indirection to optimize CollectVisibleVobs
+        // if this will be no longer valid, remove said cache and just call GetShowVisual()
         return GetShowMainVisual();
 #else
         // Show helpers in spacer if wanted
@@ -283,13 +285,17 @@ public:
 #endif
 
     /** Returns whether to show the main visual or not. Only used for the spacer */
-    bool GetShowMainVisual() {
+    bool GetShowMainVisual() const {
         unsigned int flags = *reinterpret_cast<unsigned int*>(THISPTR_OFFSET( GothicMemoryLocations::zCVob::Offset_Flags ));
-        return (flags & GothicMemoryLocations::zCVob::MASK_ShowVisual);
+        return GetShowMainVisual(flags);
+    }
+
+    static bool GetShowMainVisual( unsigned flags ) {
+        return flags & GothicMemoryLocations::zCVob::MASK_ShowVisual;
     }
 
     /** Vob type */
-    EVobType GetVobType() {
+    EVobType GetVobType() const {
         return *reinterpret_cast<EVobType*>(THISPTR_OFFSET( GothicMemoryLocations::zCVob::Offset_Type ));
     }
 

@@ -43,15 +43,12 @@ public:
     virtual void OnVobRemovedFromWorld( BaseVobInfo* vob );
 
 protected:
-    /** Renders the scene with the given view-proj-matrices */
-    void RenderCubemapFace( const XMFLOAT4X4& view, const XMFLOAT4X4& proj, UINT faceIdx );
-
     /** Renders all cubemap faces at once, using the geometry shader */
     void RenderFullCubemap();
 
     std::list<VobInfo*> VobCache;
     std::list<SkeletalVobInfo*> SkeletalVobCache;
-    std::map<MeshKey, WorldMeshInfo*, cmpMeshKey> WorldMeshCache;
+    std::map<MeshKey, MeshInfo*, cmpMeshKey> WorldMeshCache;
     bool WorldCacheInvalid;
 
     VobLightInfo* LightInfo;

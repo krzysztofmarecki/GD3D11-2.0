@@ -37,6 +37,30 @@ struct INT2 {
     int y;
 };
 
+struct INT3 {
+    INT3( int x, int y, int z ) {
+        this->x = x;
+        this->y = y;
+        this->z = z;
+    }
+
+    INT3( const XMFLOAT3& v ) {
+        this->x = static_cast<int>(v.x + 0.5f);
+        this->y = static_cast<int>(v.y + 0.5f);
+        this->z = static_cast<int>(v.z + 0.5f);
+    }
+
+    INT3() { x = 0; y = 0; }
+
+    std::string toString() const {
+        return "(" + std::to_string( x ) + ", " + std::to_string( y ) + ", " + std::to_string( z ) + ")";
+    }
+
+    int x;
+    int y;
+    int z;
+};
+
 struct INT4 {
     INT4( int x, int y, int z, int w ) {
         this->x = x;

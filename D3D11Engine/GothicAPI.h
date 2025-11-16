@@ -5,6 +5,8 @@
 #include "zCTree.h"
 #include "zCPolyStrip.h"
 #include "zTypes.h"
+#include "OcclusionCulling.h"
+#include "CullingUtility.h"
 
 #define START_TIMING Engine::GAPI->GetRendererState().RendererInfo.Timing.Start
 #define STOP_TIMING Engine::GAPI->GetRendererState().RendererInfo.Timing.Stop
@@ -16,6 +18,7 @@ class zCBspBase;
 class zCModelPrototype;
 struct ScreenSpaceLine;
 struct LineVertex;
+using Section2D_t = std::map<int, std::map<int, WorldMeshSectionInfo>>;
 
 struct BspInfo {
     BspInfo() {
@@ -222,7 +225,7 @@ public:
     void OnWorldUpdate();
 
     /** Called when a VOB got added to the BSP-Tree or the world */
-    void OnAddVob( zCVob* vob, zCWorld* world );
+    void OnAddVob( zCVob* vob, zCWorld* world, bool light = false );
 
     /** Called when a VOB got removed from the world */
     void OnRemovedVob( zCVob* vob, zCWorld* world );
@@ -253,6 +256,7 @@ public:
 
     /** Returns the GraphicsState */
     GothicRendererState& GetRendererState();
+    GothicRendererTiming& GetTimings(); // kmarecki todo: do enginu
 
     /** Returns in which directory we started in */
     const std::string& GetStartDirectory();
@@ -293,7 +297,7 @@ public:
     void GetVisibleDecalList( std::vector<zCVob*>& decals );
 
     /** Returns a list of visible particle-effects */
-    void GetVisibleParticleEffectsList( std::vector<zCVob*>& pfxList );
+    void GetVisibleParticleEffectsList( const OcclusionCulling& occlusionCulling, std::vector<zCVob*>& pfxList );
 
     /** Sets the Projection matrix */
     void XM_CALLCONV SetProjTransformXM( const XMMATRIX proj );
@@ -358,12 +362,10 @@ public:
     /** Returns the loaded sections */
     std::map<int, std::map<int, WorldMeshSectionInfo>>& GetWorldSections();
 
-    /** Returns the wrapped world mesh */
-    MeshInfo* GetWrappedWorldMesh();
+    const std::vector<WorldMeshBatch>& GetWrappedWorldMeshBatchesForCPUCulling();
 
     /** Returns the loaded skeletal mesh vobs */
     std::list<SkeletalVobInfo*>& GetSkeletalMeshVobs();
-    std::list<SkeletalVobInfo*>& GetAnimatedSkeletalMeshVobs();
 
     /** Returns the current cameraposition */
     XMFLOAT3 GetCameraPosition();
@@ -394,11 +396,6 @@ public:
 
     /** Traces a visual info. Returns -1 if not hit, distance otherwise */
     float TraceVisualInfo( const XMFLOAT3& origin, const XMFLOAT3& dir, BaseVisualInfo* visual, zCMaterial** hitMaterial = nullptr );
-
-#if ENABLE_TESSELATION > 0
-    /** Applies tesselation-settings for all mesh-parts using the given info */
-    void ApplyTesselationSettingsForAllMeshPartsUsing( MaterialInfo* info, int amount = 1 );
-#endif
 
     /** Returns the GSky-Object */
     GSky* GetSky() const;
@@ -439,9 +436,6 @@ public:
     /** Returns global time */
     float GetTimeSeconds();
 
-    /** Builds the static mesh instancing cache */
-    void BuildStaticMeshInstancingCache();
-
     /** Draws the AABB for the BSP-Tree using the line renderer*/
     void DebugDrawBSPTree();
 
@@ -449,22 +443,14 @@ public:
     void DebugDrawTreeNode( zCBspBase* base, zTBBox3D boxCell, int clipFlags = 63 );
 
     /** Draws particles, in a simple way */
-    void DrawParticlesSimple();
+    void DrawParticlesSimple( const OcclusionCulling& occlusionCulling );
 
     /** Prepares poly strips for feeding into renderer (weapon and effect trails) */
     void CalcPolyStripMeshes();
 
     /** Moves the given vob from a BSP-Node to the dynamic vob list */
     void MoveVobFromBspToDynamic( VobInfo* vob );
-    void MoveVobFromBspToDynamic( SkeletalVobInfo* vob );
-
-    std::vector<VobInfo*>::iterator MoveVobFromBspToDynamic( VobInfo* vob, std::vector<VobInfo*>* source );
-
-    /** Collects vobs using gothics BSP-Tree */
-    void CollectVisibleVobs( std::vector<VobInfo*>& vobs, std::vector<VobLightInfo*>& lights, std::vector<SkeletalVobInfo*>& mobs );
-
-    /** Collects visible sections from the current camera perspective */
-    void CollectVisibleSections( std::vector<WorldMeshSectionInfo*>& sections );
+    void RemoveVobFromBsp( SkeletalVobInfo* vob );
 
     /** Builds our BspTreeVobMap */
     void BuildBspVobMapCache();
@@ -677,6 +663,9 @@ public:
     /** Get sky timescale variable */
     float GetSkyTimeScale();
 
+    void AddGhostForDrawing( SkeletalVobInfo* ghost, float dist );
+    void AddVNSkeletalVobs( SkeletalVobInfo* skeletalVob ) { VNSkeletalVobs.emplace_back( skeletalVob ); }
+
 private:
     /** Collects polygons in the given AABB */
     void CollectPolygonsInAABBRec( BspInfo* base, const zTBBox3D& bbox, std::vector<zCPolygon*>& list );
@@ -686,9 +675,6 @@ private:
 
     /** Helper function for going through the bsp-tree */
     void BuildBspVobMapCacheHelper( zCBspBase* base );
-
-    /** Recursive helper function to draw collect the vobs */
-    void CollectVisibleVobsHelper( BspInfo* base, zTBBox3D boxCell, int clipFlags, std::vector<VobInfo*>& vobs, std::vector<VobLightInfo*>& lights, std::vector<SkeletalVobInfo*>& mobs );
 
     /** Applys the suppressed textures */
     void ApplySuppressedSectionTextures();
@@ -719,12 +705,10 @@ private:
     std::map<zCTexture*, ParticleRenderInfo> FrameParticleInfo;
 
     /** Loaded game sections */
-    std::map<int, std::map<int, WorldMeshSectionInfo>> WorldSections;
-    MeshInfo* WrappedWorldMesh;
+    Section2D_t WorldSections2D;
 
     /** List of vobs with skeletal meshes (Having a zCModel-Visual) */
     std::list<SkeletalVobInfo*> SkeletalMeshVobs;
-    std::list<SkeletalVobInfo*> AnimatedSkeletalVobs;
     std::vector<std::pair<float, SkeletalVobInfo*>> GhostSkeletalVobs;
     std::vector<SkeletalVobInfo*> VNSkeletalVobs;
 
@@ -757,9 +741,6 @@ private:
 
     /** Set of all vobs we registered by now */
     std::unordered_set<zCVob*> RegisteredVobs;
-
-    /** List of dynamically added vobs */
-    std::list<VobInfo*> DynamicallyAddedVobs;
 
     /** Map of vobs and VobIndfos */
     std::unordered_map<zCVob*, VobInfo*> VobMap;

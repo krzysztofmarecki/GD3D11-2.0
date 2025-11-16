@@ -93,52 +93,74 @@ struct VisualTesselationSettings {
 
 /** Holds information about a mesh, ready to be loaded into the renderer */
 struct MeshInfo {
+public:
     MeshInfo() {
         MeshVertexBuffer = nullptr;
         MeshIndexBuffer = nullptr;
-        BaseIndexLocation = 0;
+        BaseIndexLocationMI = -1;
         MeshIndex = -1;
+        NumIndicies = 0;
 #if ENABLE_TESSELATION > 0
         MeshIndexBufferPNAEN = nullptr;
 #endif
     }
+    MeshInfo( const std::vector<ExVertexStruct>& unindexedTriangleList );
 
     virtual ~MeshInfo();
 
     /** Creates buffers for this mesh info */
     XRESULT Create( ExVertexStruct* vertices, unsigned int numVertices, VERTEX_INDEX* indices, unsigned int numIndices );
 
+    const __m128 GetAABBMin() const { return aabbMin; }
+    const __m128 GetAABBMax() const { return aabbMax; }
+
+    const D3D11VertexBuffer* GetVB() const { return MeshVertexBuffer; }
+    const D3D11VertexBuffer* GetIB() const { return MeshIndexBuffer; }
+
     D3D11VertexBuffer* MeshVertexBuffer;
     D3D11VertexBuffer* MeshIndexBuffer;
+
+    // we only keep CPU copy for poly cache for local light shadows
+    // I will get rid of it soon
     std::vector<ExVertexStruct> Vertices;
     std::vector<VERTEX_INDEX> Indices;
+    int NumIndicies;
 
 #if ENABLE_TESSELATION > 0
     D3D11VertexBuffer* MeshIndexBufferPNAEN;
     std::vector<VERTEX_INDEX> IndicesPNAEN;
     std::vector<ExVertexStruct> VerticesPNAEN;
 #endif
-    unsigned int BaseIndexLocation;
+    unsigned int BaseIndexLocationMI = -1;
     unsigned int MeshIndex;
+
+    __m128 aabbMin = _mm_set_ps1(  FLT_MAX );
+    __m128 aabbMax = _mm_set_ps1( -FLT_MAX );
 };
 
-struct WorldMeshInfo : public MeshInfo {
-    WorldMeshInfo() {
-        SaveInfo = false;
-    }
+struct WorldMeshInfoMaterialInfo {
+    const MeshInfo* m_mi; // kmarecki: not owner, world's lifetime should be well defined, I will rewrite everything to shared_ptr later
+    MeshKey m_meshKey;
 
-#if ENABLE_TESSELATION > 0
-    /** Saves the info for this visual */
-    void SaveWorldMeshInfo( const std::string& name );
+    explicit WorldMeshInfoMaterialInfo( const MeshInfo* mi, MeshKey meshKey ) : m_mi( mi ), m_meshKey( meshKey ) {};
+};
 
-    /** Loads the info for this visual */
-    void LoadWorldMeshInfo( const std::string& name );
+class WorldMeshInfoMaterialInfoCompact {
+    D3D11VertexBuffer vb;
+    D3D11VertexBuffer ib;
+    __m128 aabbMin;
+    __m128 aabbMax;
+    unsigned numIndicies;
 
-    VisualTesselationSettings TesselationSettings;
-#endif
+public:
+    explicit WorldMeshInfoMaterialInfoCompact( const std::vector<ExVertexStruct>& uninexedVertexBuffer );
 
-    /** If true we will save an info-file on next zen-resource-save */
-    bool SaveInfo;
+    const D3D11VertexBuffer& GetVB() const { return vb; }
+    const D3D11VertexBuffer& GetIB() const { return ib; }
+
+    const __m128 GetAABBMin() const { return aabbMin; }
+    const __m128 GetAABBMax() const { return aabbMax; }
+    const unsigned GetNumIndicies() const { return numIndicies; }
 };
 
 struct QuadMarkInfo {
@@ -227,9 +249,6 @@ struct BaseVisualInfo {
     /** Meshes bounding box */
     zTBBox3D BBox;
 
-    /** Meshes midpoint */
-    XMFLOAT3 MidPoint;
-
     /** Games visual */
     zCVisual* Visual;
 
@@ -245,7 +264,6 @@ struct MeshVisualInfo : public BaseVisualInfo {
         Visual = nullptr;
         MorphMeshVisual = nullptr;
         UnloadedSomething = false;
-        StartInstanceNum = 0;
         FullMesh = nullptr;
     }
 
@@ -254,11 +272,6 @@ struct MeshVisualInfo : public BaseVisualInfo {
             zCObject_Release( MorphMeshVisual );
         }
         delete FullMesh;
-    }
-
-    /** Starts a new frame for this mesh */
-    void StartNewFrame() {
-        Instances.clear();
     }
 
 #if ENABLE_TESSELATION > 0
@@ -272,8 +285,6 @@ struct MeshVisualInfo : public BaseVisualInfo {
     std::vector<std::pair<MeshKey, std::vector<MeshInfo*>>> MeshesCached;
 
     //zCProgMeshProto* Visual;
-    std::vector<VobInstanceInfo> Instances;
-    unsigned int StartInstanceNum;
 
     /** Full mesh of this */
     MeshInfo* FullMesh;
@@ -334,6 +345,7 @@ struct BaseVobInfo {
 };
 
 struct WorldMeshSectionInfo;
+class Octree;
 struct VobInfo : public BaseVobInfo {
     VobInfo() {
         //Vob = nullptr;
@@ -341,6 +353,7 @@ struct VobInfo : public BaseVobInfo {
         IsIndoorVob = false;
         VisibleInRenderPass = false;
         VobSection = nullptr;
+        node = nullptr;
     }
 
     ~VobInfo() {
@@ -374,6 +387,34 @@ struct VobInfo : public BaseVobInfo {
 
     /** Color the underlaying polygon has */
     DWORD GroundColor;
+
+    Octree* node;
+};
+
+struct VobBB {
+    VobInfo* vob;
+    __m128 aabbMin;
+    __m128 aabbMax;
+    // kmarecki: Currently (it could exist in Gothic's engine, we just don't intercept it)
+    // there is no callback to detect when MASK_ShowVisual is changed, and it sadly can change after adding vob.
+    // So we can't filter data up front when adding it to our tree, so instead of going through VobInfo*,
+    // I store direct pointer to flags, thus cutting 1 level of indirection.
+    // In my test case it reduces overhead of checking this flag for vobs from 1ms to 0.5ms @3770k Chronicles of Myrtana in the middle of the city on top of some buildings
+#if !defined(BUILD_SPACER_NET) && !defined(BUILD_SPACER)
+    const unsigned* pVobFlag;
+#endif
+};
+
+struct SkeletalVobBB {
+    struct SkeletalVobInfo* mob;
+    __m128 aabbMin;
+    __m128 aabbMax;
+};
+
+struct VobLightBB {
+    struct VobLightInfo* light;
+    __m128 aabbMin;
+    __m128 aabbMax;
 };
 
 class zCVobLight;
@@ -387,6 +428,7 @@ struct VobLightInfo {
         IsIndoorVob = false;
         DynamicShadows = false;
         UpdateShadows = true;
+        node = nullptr;
     }
 
     ~VobLightInfo() {
@@ -413,6 +455,8 @@ struct VobLightInfo {
 
     /** Position where we were rendered the last time */
     XMFLOAT3 LastRenderedPosition;
+
+    Octree* node;
 };
 
 
@@ -421,9 +465,9 @@ struct SkeletalVobInfo : public BaseVobInfo {
     SkeletalVobInfo() {
         Vob = nullptr;
         VisualInfo = nullptr;
-        IndoorVob = false;
         VisibleInRenderPass = false;
         VobConstantBuffer = nullptr;
+        node = nullptr;
     }
 
     ~SkeletalVobInfo() {
@@ -447,9 +491,6 @@ struct SkeletalVobInfo : public BaseVobInfo {
     /** Map of visuals attached to nodes */
     std::map<int, std::vector<MeshVisualInfo*>> NodeAttachments;
 
-    /** Indoor* */
-    bool IndoorVob;
-
     /** Flag to see if this vob was drawn in the current render pass. Used to collect the same vob only once. */
     bool VisibleInRenderPass;
 
@@ -458,6 +499,8 @@ struct SkeletalVobInfo : public BaseVobInfo {
 
     /** BSP-Node this is stored in */
     std::vector<BspInfo*> ParentBSPNodes;
+
+    Octree* node;
 };
 
 struct SectionInstanceCache {
@@ -519,7 +562,7 @@ struct WorldMeshSectionInfo {
     void LoadMeshInfos( const std::string& worldName, INT2 sectionPos );
 #endif
 
-    std::map<MeshKey, WorldMeshInfo*, cmpMeshKey> WorldMeshes;
+    std::map<MeshKey, MeshInfo*, cmpMeshKey> WorldMeshes; 
     std::map<D3D11Texture*, std::vector<MeshInfo*>> WorldMeshesByCustomTexture;
     std::map<zCMaterial*, std::vector<MeshInfo*>> WorldMeshesByCustomTextureOriginal;
     std::map<MeshKey, MeshInfo*, cmpMeshKey> SuppressedMeshes;
@@ -542,7 +585,7 @@ struct WorldMeshSectionInfo {
 
     SectionInstanceCache InstanceCache;
 
-    unsigned int BaseIndexLocation;
+    unsigned int BaseIndexLocationWMSI;
     unsigned int NumIndices;
 };
 
@@ -554,13 +597,43 @@ struct WorldInfo {
         CustomWorldLoaded = false;
     }
 
-    XMFLOAT2 MidPoint;
-    float LowestVertex;
-    float HighestVertex;
     zCBspTree* BspTree;
     zCWorld* MainWorld;
     std::string WorldName;
     bool CustomWorldLoaded;
+};
+
+
+struct WorldMeshBatch {
+    enum LoD {
+        MainCameraLoD0 = 0,
+        MainCameraLoD1,
+        MainCameraLoD2,
+        //MainCameraLoD3,
+        ShadowMapLoD0,
+        //ShadowMapLoD1,
+        COUNT,
+        MAIN_CAMERA_COUNT = 3,
+        SHADOW_MAP_COUNT = 1,
+        MOST_DETAILED_LOD = 0
+    };
+
+    const static float LOD_SIZE[WorldMeshBatch::LoD::COUNT];
+
+    WorldMeshBatch( const std::vector<float3>& notIndexedVertexBuffer );
+    WorldMeshBatch( std::array<std::vector<unsigned int>, LoD::COUNT> indicies, std::array<std::vector<float4>, LoD::COUNT> verticies, std::array<__m128, LoD::COUNT> aabbMin, std::array<__m128, LoD::COUNT> aabbMax );
+
+
+    __m128 GetAABBMin(int lod = LoD::MOST_DETAILED_LOD ) const { return aabbMin[lod]; }
+    __m128 GetAABBMax(int lod = LoD::MOST_DETAILED_LOD) const { return aabbMax[lod]; }
+    const std::vector<unsigned int>& GetIndicies(int lod) const { return indicies[lod]; }
+    const std::vector<float4>& GetVerticies(int lod) const { return verticies[lod]; }
+
+private:
+    std::array<std::vector<unsigned int>, LoD::COUNT> indicies;
+    std::array<std::vector<float4>, LoD::COUNT> verticies;
+    std::array<__m128, LoD::COUNT> aabbMin;
+    std::array<__m128, LoD::COUNT> aabbMax;
 };
 
 #pragma warning( pop )

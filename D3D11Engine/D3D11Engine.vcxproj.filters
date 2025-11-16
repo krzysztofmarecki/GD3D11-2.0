@@ -73,6 +73,9 @@
     <Filter Include="Detours">
       <UniqueIdentifier>{cc76209d-e83c-4217-9632-b333a4ee7d49}</UniqueIdentifier>
     </Filter>
+    <Filter Include="JobSystem">
+      <UniqueIdentifier>{487ccb40-ec64-48d6-949f-ef0c4964db02}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />
@@ -441,9 +444,6 @@
     <ClInclude Include="D3D11PFX_GodRays.h">
       <Filter>Engine\D3D11\PFX\Effects</Filter>
     </ClInclude>
-    <ClInclude Include="D3D11OcclusionQuerry.h">
-      <Filter>Engine\D3D11</Filter>
-    </ClInclude>
     <ClInclude Include="D3D11GraphicsEngineBase.h" />
     <ClInclude Include="D3D11GodRayEffect.h">
       <Filter>Engine\D3D11</Filter>
@@ -737,6 +737,21 @@
     <ClInclude Include="Detours\detver.h">
       <Filter>Detours</Filter>
     </ClInclude>
+    <ClInclude Include="OcclusionCulling.h" />
+    <ClInclude Include="Octree.h" />
+    <ClInclude Include="CullingUtility.h" />
+    <ClInclude Include="JobSystem\JobSystem.h">
+      <Filter>JobSystem</Filter>
+    </ClInclude>
+    <ClInclude Include="JobSystem\types.h">
+      <Filter>JobSystem</Filter>
+    </ClInclude>
+    <ClInclude Include="JobSystem\SpinLock.h">
+      <Filter>JobSystem</Filter>
+    </ClInclude>
+    <ClInclude Include="JobSystem\RingBuffer.h">
+      <Filter>JobSystem</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp" />
@@ -923,9 +938,6 @@
     <ClCompile Include="zCSoundSystem.h">
       <Filter>ZenGin\Classes</Filter>
     </ClCompile>
-    <ClCompile Include="D3D11OcclusionQuerry.cpp">
-      <Filter>Engine\D3D11</Filter>
-    </ClCompile>
     <ClCompile Include="D3D11GraphicsEngineBase.cpp" />
     <ClCompile Include="D3D11GodRayEffect.cpp">
       <Filter>Engine\D3D11</Filter>
@@ -994,6 +1006,12 @@
     </ClCompile>
     <ClCompile Include="Detours\modules.cpp">
       <Filter>Detours</Filter>
+    </ClCompile>
+    <ClCompile Include="OcclusionCulling.cpp" />
+    <ClCompile Include="Octree.cpp" />
+    <ClCompile Include="CullingUtility.cpp" />
+    <ClCompile Include="JobSystem\JobSystem.cpp">
+      <Filter>JobSystem</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

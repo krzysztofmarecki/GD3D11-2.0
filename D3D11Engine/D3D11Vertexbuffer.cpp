@@ -6,12 +6,12 @@
 #include <DirectXMesh.h>
 #include "D3D11_Helpers.h"
 
-D3D11VertexBuffer::D3D11VertexBuffer() {}
+D3D11VertexBuffer::D3D11VertexBuffer( std::string name ) : debugName( name ) {};
 
 D3D11VertexBuffer::~D3D11VertexBuffer() {}
 
 /** Creates the vertexbuffer with the given arguments */
-XRESULT D3D11VertexBuffer::Init( void* initData, unsigned int sizeInBytes, EBindFlags EBindFlags, EUsageFlags usage, ECPUAccessFlags cpuAccess, const std::string& fileName, unsigned int structuredByteSize ) {
+XRESULT D3D11VertexBuffer::Init( const void* initData, unsigned int sizeInBytes, EBindFlags EBindFlags, EUsageFlags usage, ECPUAccessFlags cpuAccess, const std::string& fileName, unsigned int structuredByteSize ) {
     HRESULT hr;
     D3D11GraphicsEngineBase* engine = reinterpret_cast<D3D11GraphicsEngineBase*>(Engine::GraphicsEngine);
 
@@ -40,12 +40,11 @@ XRESULT D3D11VertexBuffer::Init( void* initData, unsigned int sizeInBytes, EBind
     if ( !initData ) {
         data = new char[bufferDesc.ByteWidth];
         memset( data, 0, bufferDesc.ByteWidth );
-
-        initData = data;
+        LogInfo() << "INIT NULL DATA FOR VERTEX BUFFER"; // kmarecki todo: we get here sometimes, investigate
     }
 
     D3D11_SUBRESOURCE_DATA InitData;
-    InitData.pSysMem = initData;
+    InitData.pSysMem = initData ? initData : data;
     InitData.SysMemPitch = 0;
     InitData.SysMemSlicePitch = 0;
 
@@ -64,7 +63,13 @@ XRESULT D3D11VertexBuffer::Init( void* initData, unsigned int sizeInBytes, EBind
         engine->GetDevice()->CreateShaderResourceView( VertexBuffer.Get(), &srvDesc, ShaderResourceView.ReleaseAndGetAddressOf() );
     }
 
-    SetDebugName( VertexBuffer.Get(), fileName );
+    if ( !fileName.empty() ) {
+        SetDebugName( VertexBuffer.Get(), fileName );
+    }
+    else {
+        SetDebugName( GetShaderResourceView().Get(), debugName + "->ShaderResourceView" );
+        SetDebugName( GetVertexBuffer().Get(), debugName + "->VertexBuffer" );
+    }
 
     delete[] data;
 
@@ -114,13 +119,35 @@ XRESULT D3D11VertexBuffer::Unmap() {
 }
 
 /** Returns the D3D11-Buffer object */
-Microsoft::WRL::ComPtr <ID3D11Buffer>& D3D11VertexBuffer::GetVertexBuffer() {
+const Microsoft::WRL::ComPtr <ID3D11Buffer>& D3D11VertexBuffer::GetVertexBuffer() const {
     return VertexBuffer;
 }
 
+void D3D11VertexBuffer::EnsureSize( unsigned requestedCapacity )
+{
+    const unsigned currentSize = GetSizeInBytes();
+    if ( currentSize < requestedCapacity ) {
+        //if ( Engine::GAPI->GetRendererState().RendererSettings.EnableDebugLog )
+        // kmarecki todo: wyifdefowaæ dla releasa
+            LogInfo() << "Instancing buffer too small (" << currentSize
+            << "), need " << requestedCapacity
+            << " bytes. Recreating buffer.";
+
+        // Buffer too small, recreate it
+        Init(
+            nullptr, requestedCapacity,
+            D3D11VertexBuffer::B_VERTEXBUFFER, D3D11VertexBuffer::U_DYNAMIC,
+            D3D11VertexBuffer::CA_WRITE );
+
+        // kmarecki todo: filename w Init
+        SetDebugName( GetShaderResourceView().Get(), debugName + "->ShaderResourceView" );
+        SetDebugName( GetVertexBuffer().Get(), debugName + "->VertexBuffer" );
+    }
+}
+ 
 /** Optimizes the given set of vertices */
 XRESULT D3D11VertexBuffer::OptimizeVertices( VERTEX_INDEX* indices, byte* vertices, unsigned int numIndices, unsigned int numVertices, unsigned int stride ) {
-    return XR_SUCCESS;
+    return XR_SUCCESS; // kmarecki todo: this never did anything
 
     uint32_t* remap = new uint32_t[numVertices];
     if ( FAILED( DirectX::OptimizeVertices( indices, numIndices / 3, numVertices, remap ) ) ) {
@@ -150,7 +177,7 @@ XRESULT D3D11VertexBuffer::OptimizeVertices( VERTEX_INDEX* indices, byte* vertic
 
 /** Optimizes the given set of vertices */
 XRESULT D3D11VertexBuffer::OptimizeFaces( VERTEX_INDEX* indices, byte* vertices, unsigned int numIndices, unsigned int numVertices, unsigned int stride ) {
-    return XR_SUCCESS;
+    return XR_SUCCESS; // kmarecki todo: this never did anything
 
     unsigned int numFaces = numIndices / 3;
     uint32_t* remap = new uint32_t[numFaces];

@@ -9,6 +9,7 @@
 #include "zCVob.h"
 #include "zCCamera.h"
 #include "zCSkyController_Outdoor.h"
+#include "zCVobLight.h"
 
 class zCCamera;
 class zCSkyController_Outdoor;
@@ -108,8 +109,16 @@ public:
 
             HookedFunctions::OriginalFunctions.original_zCWorldVobAddedToWorld( thisptr, vob );
 
+        EVobType vobType = vob->GetVobType();
+
+        if ( vobType == EVobType::zVOB_TYPE_LIGHT )  {
+            zCVobLight* vobLight = static_cast<zCVobLight*>(vob);
+            auto BB = vob->GetBBox();
+            assert( !vob->GetVisual() );
+            Engine::GAPI->OnAddVob( vob, thisptr, true);
+        }
+
         if ( vob->GetVisual() ) {
-            //LogInfo() << vob->GetVisual()->GetFileExtension(0);
             Engine::GAPI->OnAddVob( vob, thisptr );
         }
         hook_outfunc
@@ -125,7 +134,12 @@ public:
 
             // Main world
             if ( Engine::GAPI->GetRendererState().RendererSettings.AtmosphericScattering ) {
+                auto& timing = Engine::GAPI->GetRendererState().RendererInfo.Timing;
+                TimerMs timer( timing.timer3 );
+                auto beforeUpdate = std::chrono::high_resolution_clock::now();;
+                timing.timer2 =  std::chrono::duration_cast<std::chrono::nanoseconds>(beforeUpdate - timing.timepointEnd_OnStartWorldRendering ).count() * 0.000001f;
                 HookedFunctions::OriginalFunctions.original_zCWorldRender( thisptr, camera );
+                timing.timepointAfterCameraUpdate = std::chrono::high_resolution_clock::now();
             } else {
                 camera.SetFarPlane( 25000.0f );
                 HookedFunctions::OriginalFunctions.original_zCWorldRender( thisptr, camera );
